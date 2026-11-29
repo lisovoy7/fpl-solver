@@ -38,12 +38,14 @@ LAST_N_GAMES = 6
 #      no amount of "how many games" catches it. CAP_TO_SECOND_HIGHEST replaces
 #      that single observation with the second-highest in the window.
 #
-# The cap needs CAP_MIN_GAMES, and 4 is not arbitrary: capping a 2-game window is
-# the same as keeping only the worse game, and across the league it strips a
-# median 90% of the average at 2 games and 62% at 3. Below the threshold
-# shrinkage alone does the work.
+# The cap applies as soon as a player has at least 2 qualifying games
+# (CAP_MIN_GAMES = 2), so a 2- or 3-game player who qualifies via the recent
+# 2-match starter streak (e.g. Ngumoha with one huge haul and one quiet game)
+# has their single highest xG/xA game capped to their second-highest just like
+# a 4-6 game starter. At 1 game there is no second observation, so shrinkage
+# alone does the work.
 SHRINK_K = 3.0
-CAP_MIN_GAMES = 4
+CAP_MIN_GAMES = 2
 SHRUNK_COMPONENTS = ("norm_expected_goals", "norm_expected_assists")
 
 # Bonus points get the same shrinkage and a much larger k, because they carry far
