@@ -80,6 +80,8 @@ NO_BUY_PLAYERS: set[int] = {31}
 # added to the solver's candidate pool so they are eligible to buy even if they
 # have not yet met the recent-starts threshold.
 # 6 = William Saliba (Arsenal): 0.5 in GW11, 0.6x of Gabriel (4) in GW12-38.
+# 40 = Morgan Rogers (Chelsea): 4.60 in GW13.
+# 154 = Cole Palmer (Chelsea): 4.70 in GW13.
 GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
     6: {
         11: 0.50, 12: 3.09, 13: 3.47, 14: 3.47, 15: 3.44, 16: 3.44,
@@ -88,6 +90,8 @@ GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
         29: 3.47, 30: 3.56, 31: 3.14, 32: 3.44, 33: 3.47, 34: 3.44,
         35: 3.47, 36: 3.56, 37: 3.47, 38: 3.51,
     },
+    40: {13: 4.60},
+    154: {13: 4.70},
 }
 
 app = FastAPI(title="fpl-solver API", version="1.0.0")

@@ -8,6 +8,8 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fpl.predict import (  # noqa: E402
+    CAP_MIN_GAMES,
+    _cap_top_observation,
     _recent_form_average,
     generate_predictions,
 )
@@ -125,7 +127,15 @@ def test_generate_predictions_blends_80_20_and_ignores_sub_55_cameos() -> None:
     assert abs(blended_tot[2] - want_2) < 1e-9, (blended_tot[2], want_2)
 
 
+def test_cap_top_observation_applies_to_2_and_3_game_windows() -> None:
+    assert CAP_MIN_GAMES == 2
+    assert list(_cap_top_observation([0.04, 0.71])) == [0.04, 0.04]
+    assert list(_cap_top_observation([0.04, 0.71, 0.07])) == [0.04, 0.07, 0.07]
+    assert list(_cap_top_observation([0.71])) == [0.71]
+
+
 if __name__ == "__main__":
     test_recent_form_average_capping_and_padding()
     test_generate_predictions_blends_80_20_and_ignores_sub_55_cameos()
+    test_cap_top_observation_applies_to_2_and_3_game_windows()
     print("all recent-form blend tests passed")
