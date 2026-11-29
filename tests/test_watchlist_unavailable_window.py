@@ -224,6 +224,56 @@ def test_thiago_joao_pedro_cherki_and_never_fit():
     assert float(adjusted[adjusted["element"] == CHERKI]["predicted_points"].iloc[0]) == 4.5
 
 
+def test_present_streak_last_two_calendar_matches():
+    # Szoboszlai (368): 2 starts in last 6 fit matches (GW6: 0, GW7: 31, GW8: 0, GW9: 32,
+    # GW10: 68, GW11: 90), but started each of his last 2 completed calendar matches -> eligible.
+    szoboszlai_rows = _make_rows(
+        368,
+        [
+            (6, 0, False, 0),
+            (7, 31, False, 0),
+            (8, 0, False, 0),
+            (9, 32, False, 0),
+            (10, 68, False, 0),
+            (11, 90, False, 0),
+        ],
+    )
+    # Struijk (328): 2 starts in last 6 fit matches (GW1: 0, GW2: 0, GW3: 1, GW4: 12,
+    # GW5: 85, GW6: 56), then missed GW7-11 injured (`was_unavailable = True`). Because
+    # his last 2 CALENDAR matches were 0 minutes, he must NOT qualify via present_streak.
+    struijk_rows = _make_rows(
+        328,
+        [
+            (1, 0, False, 0),
+            (2, 0, False, 0),
+            (3, 1, False, 0),
+            (4, 12, False, 0),
+            (5, 85, False, 0),
+            (6, 56, False, 0),
+            (7, 0, True, 0),
+            (8, 0, True, 0),
+            (9, 0, True, 0),
+            (10, 0, True, 0),
+            (11, 0, True, 0),
+        ],
+    )
+    gw_data = pd.DataFrame(szoboszlai_rows + struijk_rows)
+    preds = _predictions([368, 328])
+
+    eligible = create_watchlist(
+        preds,
+        gw_data,
+        min_hist_pct=0.6,
+        max_hist_window=6,
+        min_minutes=55,
+        absent_streak_games=2,
+        present_streak_games=2,
+        max_gw=11,
+    )
+    assert 368 in eligible, "Szoboszlai should qualify via 55+ min in last 2 calendar matches"
+    assert 328 not in eligible, "Struijk missed GW7-11 injured so his last 2 calendar matches were 0m"
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

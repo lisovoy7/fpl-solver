@@ -50,6 +50,7 @@ def create_watchlist(
     max_hist_window: int = 6,
     min_minutes: int = 55,
     absent_streak_games: int = 2,
+    present_streak_games: int = 2,
     must_include: Optional[List[int]] = None,
     must_exclude: Optional[List[int]] = None,
     max_gw: Optional[int] = None,
@@ -74,6 +75,9 @@ def create_watchlist(
         absent_streak_games: A player whose club's last this-many played fixtures ALL
             went under `min_minutes` for him is dropped, however many starts he banked
             earlier in the window. 0 turns it off. Same shared config row as above.
+        present_streak_games: A player who played `min_minutes`+ in each of his last
+            this-many completed calendar matches qualifies regardless of earlier
+            gameweeks in the 6-game window. 0 turns it off.
         must_include: Player IDs to always include (e.g. current squad).
         must_exclude: Player IDs to always exclude.
         max_gw: Last gameweek the eligibility window may see. Defaults to whatever
@@ -217,6 +221,39 @@ def create_watchlist(
                 "%d players under %d min in each of their last %d available played fixtures",
                 len(absent_streak), min_minutes, absent_streak_games,
             )
+
+        # Conversely, a player who played `min_minutes`+ in each of his last
+        # `present_streak_games` completed CALENDAR matches (evaluated on `played_all`
+        # without skipping `was_unavailable` rows, so an injury gap after earlier starts
+        # does not qualify) is treated as a regular starter even if he has fewer than
+        # `required_by_element` starts across his 6-game window (e.g. Szoboszlai, Pedro Porro,
+        # J.Timber returning to the starting XI for two full matches in a row).
+        present_streak: set = set()
+        if present_streak_games > 0:
+            cal_order = (
+                [gw_col]
+                + (["kickoff_time"] if "kickoff_time" in played_all.columns else [])
+                + (["fixture"] if "fixture" in played_all.columns else [])
+            )
+            last_n_cal = (
+                played_all.sort_values(cal_order)
+                .groupby("element")
+                .tail(present_streak_games)
+            )
+            cal_streak = last_n_cal.groupby("element")["minutes"].agg(
+                n="size", worst=lambda m: pd.to_numeric(m, errors="coerce").fillna(0).min()
+            )
+            present_streak = set(
+                cal_streak[
+                    (cal_streak["n"] >= present_streak_games)
+                    & (cal_streak["worst"] >= min_minutes)
+                ].index
+            )
+            logger.info(
+                "%d players with %d+ min in each of their last %d completed calendar fixtures",
+                len(present_streak), min_minutes, present_streak_games,
+            )
+
         # Kept only for the log line and for callers that still read it: the league-wide
         # requirement a club playing every gameweek in the window would face.
         min_hist_games = math.ceil(window_size * min_hist_pct)
@@ -238,6 +275,7 @@ def create_watchlist(
         recent_counts = None
         required_by_element = None
         absent_streak = set()
+        present_streak = set()
         min_hist_games = 0
 
     # 2. Total expected points per player
@@ -312,8 +350,12 @@ def create_watchlist(
         has_played_rows = len(played_all) > 0
         default_req = 1 if has_played_rows else 0
         required = remaining["element"].map(required_by_element).fillna(default_req).astype(int)
-        filtered = remaining[remaining["recent_hist_games"] >= required]
-        filtered = filtered[~filtered["element"].isin(absent_streak)]
+        clears_window = (
+            (remaining["recent_hist_games"] >= required)
+            & (~remaining["element"].isin(absent_streak))
+        )
+        clears_present_streak = remaining["element"].isin(present_streak)
+        filtered = remaining[clears_window | clears_present_streak]
     else:
         filtered = remaining[remaining["recent_hist_games"] >= min_hist_games]
 
