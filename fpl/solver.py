@@ -518,16 +518,11 @@ class FPLSolver:
             cat='Continuous',
         )
         if self.round_trip_penalty != 0.0:
-            variables['regular_move'] = pulp.LpVariable.dicts(
-                "regular_move",
-                [(p, t) for p in players for t in gameweeks],
-                lowBound=0,
-                cat='Continuous',
-            )
             variables['round_trip_excess'] = pulp.LpVariable.dicts(
                 "round_trip_excess",
                 players,
                 lowBound=0,
+                upBound=self.T,
                 cat='Continuous',
             )
         if self.wasted_5ft_penalty != 0.0:
@@ -535,6 +530,7 @@ class FPLSolver:
                 "wasted_5th_ft",
                 gameweeks,
                 lowBound=0,
+                upBound=MAX_FREE_TRANSFERS,
                 cat='Continuous',
             )
 
@@ -672,6 +668,8 @@ class FPLSolver:
         expected_points = self.expected_points
         self._low_xp_starter_pairs = []
         self._wc_hit_offsets = {}
+        self._round_trip_penalty_active = False
+        self._wasted_5ft_penalty_active = False
         objective_terms = []
         players = self.players['element'].tolist()
         gameweeks = list(range(1, self.T + 1))
@@ -765,12 +763,14 @@ class FPLSolver:
                     )
 
         if self.round_trip_penalty != 0.0 and 'round_trip_excess' in self.variables:
+            self._round_trip_penalty_active = True
             for p in players:
                 objective_terms.append(
                     self.round_trip_penalty * self.variables['round_trip_excess'][p]
                 )
 
         if self.wasted_5ft_penalty != 0.0 and 'wasted_5th_ft' in self.variables:
+            self._wasted_5ft_penalty_active = True
             for t in gameweeks:
                 objective_terms.append(
                     self.wasted_5ft_penalty * self.variables['wasted_5th_ft'][t]
@@ -830,21 +830,44 @@ class FPLSolver:
                 f"Transfer_Count_Out_{t}",
             )
 
-        if self.round_trip_penalty != 0.0 and 'round_trip_excess' in self.variables:
-            non_fh_gws = [t for t in gameweeks if t not in fh_internal_gws]
-            for p in players:
-                for t in non_fh_gws:
-                    self.prob += (
-                        self.variables['regular_move'][(p, t)]
-                        >= self.variables['s'][(p, t)] + self.variables['r'][(p, t)] - self.variables['wildcard'][t],
-                        f"Regular_Move_{p}_{t}",
-                    )
-                if non_fh_gws:
-                    self.prob += (
-                        self.variables['round_trip_excess'][p]
-                        >= pulp.lpSum([self.variables['regular_move'][(p, t)] for t in non_fh_gws]) - 1,
-                        f"Round_Trip_Excess_{p}",
-                    )
+        if getattr(self, '_round_trip_penalty_active', False) and 'round_trip_excess' in self.variables:
+            chips_used = getattr(self, 'chips_used', None) or {}
+            wc_allowed = (
+                chips_used.get('wildcard_first_half', 1) == 0
+                or chips_used.get('wildcard_second_half', 1) == 0
+                or self.force_wildcard_gw is not None
+            )
+            if not wc_allowed:
+                active_gws = [t for t in gameweeks if t not in fh_internal_gws]
+            elif self.force_wildcard_gw is not None:
+                active_gws = [
+                    t for t in gameweeks
+                    if t not in fh_internal_gws and (self.start_gw + t - 1) != self.force_wildcard_gw
+                ]
+            else:
+                active_gws = [t for t in gameweeks if t >= 2 and t not in fh_internal_gws]
+
+            if active_gws:
+                for p in players:
+                    if wc_allowed and self.force_wildcard_gw is None:
+                        self.prob += (
+                            self.variables['round_trip_excess'][p]
+                            >= pulp.lpSum(
+                                [self.variables['s'][(p, t)] + self.variables['r'][(p, t)] for t in active_gws]
+                            )
+                            - 1
+                            - pulp.lpSum([self.variables['wildcard'][t] for t in active_gws]),
+                            f"Round_Trip_Excess_{p}",
+                        )
+                    else:
+                        self.prob += (
+                            self.variables['round_trip_excess'][p]
+                            >= pulp.lpSum(
+                                [self.variables['s'][(p, t)] + self.variables['r'][(p, t)] for t in active_gws]
+                            )
+                            - 1,
+                            f"Round_Trip_Excess_{p}",
+                        )
 
         logger.debug("Squad flow constraints added")
 
@@ -883,7 +906,7 @@ class FPLSolver:
             )
             self.prob += (self.variables['A'][t + 1] <= MAX_FREE_TRANSFERS, f"Transfer_Cap_{t}")
 
-        if self.wasted_5ft_penalty != 0.0 and 'wasted_5th_ft' in self.variables:
+        if getattr(self, '_wasted_5ft_penalty_active', False) and 'wasted_5th_ft' in self.variables:
             fh_internal_gws = {
                 gw - self.start_gw + 1
                 for gw in self.free_hit_gws
@@ -2075,7 +2098,7 @@ class FPLSolver:
                 for p in self.players['element'].tolist()
                 if p in self.variables.get('round_trip_excess', {})
             )
-            if getattr(self, 'round_trip_penalty', 0)
+            if getattr(self, '_round_trip_penalty_active', False)
             else 0.0
         )
         wasted_5ft_penalty_applied = (
@@ -2085,7 +2108,7 @@ class FPLSolver:
                 for t in range(1, self.T + 1)
                 if t in self.variables.get('wasted_5th_ft', {})
             )
-            if getattr(self, 'wasted_5ft_penalty', 0)
+            if getattr(self, '_wasted_5ft_penalty_active', False)
             else 0.0
         )
 
