@@ -139,6 +139,7 @@ ELIGIBILITY_DEFAULTS = {
     "max_hist_window": 6,
     "min_minutes": 55,
     "absent_streak_games": 2,
+    "present_streak_games": 2,
     "extra_players": [],
 }
 _ELIGIBILITY_CACHE: dict[str, Any] = {"value": None, "fetched_at": 0.0}
@@ -1695,6 +1696,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     # exclude everyone, so it's disabled while proxy predictions are in use.
     min_hist_pct = 0.0 if use_proxy else eligibility["min_hist_pct"]
     absent_streak_games = 0 if use_proxy else eligibility["absent_streak_games"]
+    present_streak_games = 0 if use_proxy else eligibility["present_streak_games"]
     # max_gw holds the start filter to the same gameweek the points were priced from. The
     # history sync lands an hour before predictions regenerate, so without this every sync
     # opens an hour in which a player can clear the filter on a match his own prediction
@@ -1705,6 +1707,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         max_hist_window=eligibility["max_hist_window"],
         min_minutes=eligibility["min_minutes"],
         absent_streak_games=absent_streak_games,
+        present_streak_games=present_streak_games,
         must_include=explicit_include, must_exclude=pool_exclude,
         max_gw=predictions_through_gw,
     )
@@ -1715,6 +1718,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         min_minutes=eligibility["min_minutes"],
         # The proxy path has no real minutes to judge a streak by, same as min_hist_pct.
         absent_streak_games=absent_streak_games,
+        present_streak_games=present_streak_games,
         must_include=must_include, must_exclude=pool_exclude,
         max_gw=predictions_through_gw,
     )
