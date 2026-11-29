@@ -556,6 +556,13 @@ class FPLSolver:
                 forced.add(pid)
         return forced
 
+    def _forced_squad_ids_for_gw(self, actual_gw: int) -> set:
+        forced = set()
+        for pid, gws in (self.forced_squad_players or []):
+            if actual_gw in (gws or []):
+                forced.add(pid)
+        return forced
+
     def _effective_xp(self, p: int, actual_gw: int) -> float:
         if any(p == pid and actual_gw in gws for pid, gws in self.non_playing_players):
             return 0.0
@@ -2155,6 +2162,29 @@ class FPLSolver:
             captain = [p for p in players if _on(self.variables['c'][(p, t)])]
             if captain:
                 solution['captains'][t] = captain[0]
+
+        # Cash left after that gameweek's moves, in units. Read straight off the model so
+        # the number reported can never disagree with the constraint that produced it.
+        # Rounded to the nearest tenth: prices are whole tenths, so anything else is
+        # floating-point noise from the LP relaxation.
+        for t in gameweeks:
+            value = self.variables['bank'][t].varValue
+            solution['bank'][t] = round(float(value)) if value is not None else None
+
+        # Fold post-Wildcard transfers of bench-only players back into the Wildcard week.
+        # Because bench players contribute 0 points outside Bench Boost and regular free
+        # transfers carry 0 cost inside the mip_gap band, the solver can leave an owned or
+        # placeholder player on the Wildcard bench and spend free transfers 1-4 weeks later
+        # to bring in his real replacement without ever starting him in between.
+        absorbed_any = self._absorb_wildcard_bench_transfers(solution)
+
+        forced_vc_by_gw = {}
+        for pid, gws in self.forced_vice_captain_players:
+            for gw in gws:
+                if gw not in forced_vc_by_gw:
+                    forced_vc_by_gw[gw] = pid
+
+        for t in gameweeks:
             actual_gw = self.start_gw + t - 1
             forced_vc = forced_vc_by_gw.get(actual_gw)
             starters = solution['lineups'][t]['starters']
@@ -2171,29 +2201,36 @@ class FPLSolver:
                 elif other_starters:
                     solution['vice_captains'][t] = other_starters[0]
 
-        # Replay the free-transfer ledger, spending free transfers before taking hits.
-        #
-        # The MILP bounds penalty_transfers below by (u - A) but never pins it there, and
-        # add_transfer_banking_constraints() banks A[t+1] off `u - penalty_transfers` — so
-        # a solve can over-declare a hit to un-spend a free transfer and roll it forward,
-        # reporting -4 in a gameweek that had a transfer spare. FPL applies free transfers
-        # first and gives you no way to decline one, so such a plan is not executable as
-        # printed. Pinning penalty_transfers in the model needs an indicator per gameweek,
-        # and at horizon 19 those extra binaries push CBC past the feasibility-pump cliff
-        # described in TECHNICAL.md (scenarios come back INFEASIBLE and the job dies), so
-        # the ledger is rebuilt here instead.
-        #
-        # This loses nothing. Over-declaring is exactly break-even — a -4 buys a banked
-        # transfer worth at most one future -4 — so the schedule the solver picked is
-        # still optimal, and replaying it honestly yields the same total hits. Only the
-        # gameweeks they are attributed to change.
+        # Replay the free-transfer ledger from the actual squad transitions, spending
+        # free transfers before taking hits. Reading transitions from `solution['squads']`
+        # (rather than raw `s`/`r` variables) both reflects any Wildcard bench transfers
+        # absorbed above and strips zero-cost same-week `s == r == 1` no-op pairs.
+        fh_internal_gws = {
+            gw - self.start_gw + 1
+            for gw in self.free_hit_gws
+            if 1 <= gw - self.start_gw + 1 <= self.T
+        }
+        transfers_in_by_t = {}
+        transfers_out_by_t = {}
+        for t in gameweeks:
+            if t in fh_internal_gws:
+                transfers_in_by_t[t] = []
+                transfers_out_by_t[t] = []
+                continue
+            prev_set = set(self.initial_squad or []) if t == 1 else set(solution['squads'][t - 1])
+            curr_set = set(solution['squads'][t])
+            transfers_in_by_t[t] = [p for p in players if p in curr_set and p not in prev_set]
+            transfers_out_by_t[t] = [p for p in players if p in prev_set and p not in curr_set]
+
         honest_available = {}
         honest_paid = {}
         available = self.initial_transfers
         for t in gameweeks:
             honest_available[t] = available
-            used = _count(self.variables['u'][t])
-            if _on(self.variables['wildcard'][t]) or (self.start_gw + t - 1) in self.free_hit_gws:
+            raw_u = _count(self.variables['u'][t])
+            has_sr = any(_on(self.variables['s'][(p, t)]) or _on(self.variables['r'][(p, t)]) for p in players)
+            used = len(transfers_in_by_t[t]) if (has_sr or transfers_in_by_t[t] or transfers_out_by_t[t]) else raw_u
+            if _on(self.variables['wildcard'][t]) or t in fh_internal_gws:
                 # Both chips make the gameweek's transfers free and leave the balance
                 # untouched, matching Transfer_Banking_Wildcard_* / FreeHit_Transfer_Preserve.
                 honest_paid[t] = 0
@@ -2201,10 +2238,22 @@ class FPLSolver:
             honest_paid[t] = max(0, used - available)
             available = min(MAX_FREE_TRANSFERS, available - min(used, available) + 1)
 
+        if absorbed_any:
+            milp_paid_total = sum(
+                _count(self.variables['penalty_transfers'][t])
+                for t in gameweeks
+                if (self.start_gw + t - 1) not in self.free_hit_gws
+            )
+            honest_paid_total = sum(honest_paid.values())
+            if honest_paid_total != milp_paid_total:
+                solution['objective_value'] += TRANSFER_PENALTY_POINTS * (honest_paid_total - milp_paid_total)
+
         for t in gameweeks:
-            transfers_in = [p for p in players if _on(self.variables['s'][(p, t)])]
-            transfers_out = [p for p in players if _on(self.variables['r'][(p, t)])]
-            transfers_used = _count(self.variables['u'][t])
+            transfers_in = transfers_in_by_t[t]
+            transfers_out = transfers_out_by_t[t]
+            raw_u = _count(self.variables['u'][t])
+            has_sr = any(_on(self.variables['s'][(p, t)]) or _on(self.variables['r'][(p, t)]) for p in players)
+            transfers_used = len(transfers_in) if (has_sr or transfers_in or transfers_out) else raw_u
             free_transfers_available = honest_available[t]
             wildcard_active = _on(self.variables['wildcard'][t])
             paid_transfers = honest_paid[t]
@@ -2219,14 +2268,6 @@ class FPLSolver:
                 'available_transfers': free_transfers_available,
                 'wildcard_active': wildcard_active,
             }
-
-        # Cash left after that gameweek's moves, in units. Read straight off the model so
-        # the number reported can never disagree with the constraint that produced it.
-        # Rounded to the nearest tenth: prices are whole tenths, so anything else is
-        # floating-point noise from the LP relaxation.
-        for t in gameweeks:
-            value = self.variables['bank'][t].varValue
-            solution['bank'][t] = round(float(value)) if value is not None else None
 
         for t in gameweeks:
             chips_used = []
@@ -2243,3 +2284,200 @@ class FPLSolver:
 
         logger.debug("Solution extracted successfully")
         return solution
+
+    def _absorb_wildcard_bench_transfers(self, solution: Dict) -> bool:
+        """
+        Fold post-Wildcard transfers of bench-only players back into the Wildcard week.
+
+        If a Wildcard is played in internal gameweek `t_wc` and a player `p_out` sits on
+        the bench in every gameweek `t_wc .. t - 1` (never starting and never used on a
+        Bench Boost) before being transferred out in gameweek `t` for a same-position
+        player `p_in`, replace `p_out` with `p_in` from `t_wc` onward whenever `p_in` is
+        affordable and respects the 3-per-club limit across `t_wc .. t - 1`.
+        """
+        if (
+            self.players is None
+            or 'position' not in self.players.columns
+            or 'value' not in self.players.columns
+            or 'wildcard' not in self.variables
+        ):
+            return False
+
+        gameweeks = list(range(1, self.T + 1))
+        wc_gws = [t for t in gameweeks if t in self.variables['wildcard'] and _on(self.variables['wildcard'][t])]
+        if not wc_gws:
+            return False
+
+        fh_internal_gws = {
+            gw - self.start_gw + 1
+            for gw in self.free_hit_gws
+            if 1 <= gw - self.start_gw + 1 <= self.T
+        }
+        bb_internal_gw = (
+            self.bench_boost_gw - self.start_gw + 1
+            if self.bench_boost_gw > 0 and 1 <= self.bench_boost_gw - self.start_gw + 1 <= self.T
+            else -1
+        )
+        pos_map = dict(zip(self.players['element'], self.players['position']))
+        buy_price = {int(p): float(v) for p, v in zip(self.players['element'], self.players['value'])}
+        sell_price = self.sale_prices()
+        banned_set = set(self.banned_players or [])
+        squads = solution['squads']
+        lineups = solution['lineups']
+        banks = solution['bank']
+
+        absorbed_by_gw: Dict[int, List[int]] = {}
+
+        for t_wc in wc_gws:
+            pre_wc_squad = set(self.initial_squad or []) if t_wc == 1 else set(squads[t_wc - 1])
+            for t in range(t_wc + 1, self.T + 1):
+                if t in wc_gws:
+                    break
+                if t in fh_internal_gws:
+                    continue
+                if any(m == bb_internal_gw for m in range(t_wc, t)):
+                    break
+
+                outs_t = [p for p in squads[t - 1] if p not in squads[t]]
+                ins_t = [p for p in squads[t] if p not in squads[t - 1]]
+                if not outs_t or not ins_t:
+                    continue
+
+                bench_outs = []
+                for p_out in outs_t:
+                    is_bench_only = True
+                    for m in range(t_wc, t):
+                        if p_out not in squads[m]:
+                            is_bench_only = False
+                            break
+                        if m in fh_internal_gws:
+                            continue
+                        actual_gw_m = self.start_gw + m - 1
+                        if (
+                            p_out in lineups[m]['starters']
+                            or p_out in self._forced_bench_ids_for_gw(actual_gw_m)
+                            or p_out in self._forced_squad_ids_for_gw(actual_gw_m)
+                        ):
+                            is_bench_only = False
+                            break
+                    if is_bench_only:
+                        bench_outs.append(p_out)
+
+                if not bench_outs:
+                    continue
+
+                # Absorb cash-releasing moves first so the freed bank can fund
+                # slight bench upgrades in the same or later gameweeks.
+                bench_outs.sort(
+                    key=lambda p: sell_price.get(p, 0.0) if p in pre_wc_squad else buy_price.get(p, 0.0),
+                    reverse=True,
+                )
+                used_ins = set()
+                for p_out in bench_outs:
+                    pos = pos_map.get(p_out)
+                    out_val = sell_price.get(p_out, 0.0) if p_out in pre_wc_squad else buy_price.get(p_out, 0.0)
+                    candidates = [
+                        p_in for p_in in ins_t
+                        if p_in not in used_ins
+                        and pos_map.get(p_in) == pos
+                        and p_in not in banned_set
+                        and p_in not in pre_wc_squad
+                        and all(p_in not in squads[m] for m in range(t_wc, t))
+                    ]
+                    candidates.sort(
+                        key=lambda p: (
+                            buy_price.get(p, 0.0),
+                            -sum(self._effective_xp(p, self.start_gw + m - 1) for m in range(t_wc, t)),
+                        )
+                    )
+                    for p_in in candidates:
+                        delta_before = out_val - buy_price.get(p_in, 0.0)
+                        delta_after = (
+                            (buy_price.get(p_out, 0.0) - sell_price.get(p_out, 0.0))
+                            if p_out not in pre_wc_squad
+                            else 0.0
+                        )
+                        if any(
+                            banks.get(m) is not None and banks[m] + delta_before < -1e-6
+                            for m in range(t_wc, t)
+                        ):
+                            continue
+                        club_in = self._club_of(p_in)
+                        if club_in is not None and any(
+                            m not in fh_internal_gws
+                            and sum(1 for p in squads[m] if p != p_out and self._club_of(p) == club_in) >= MAX_PLAYERS_PER_CLUB
+                            for m in range(t_wc, t)
+                        ):
+                            continue
+                        if any(
+                            m not in fh_internal_gws
+                            and (
+                                self._effective_xp(p_in, self.start_gw + m - 1) <= 0.0
+                                or (
+                                    m > t_wc
+                                    and self._effective_xp(p_in, self.start_gw + m - 1)
+                                    < self._effective_xp(p_out, self.start_gw + m - 1) - 0.5
+                                )
+                            )
+                            for m in range(t_wc, t)
+                        ):
+                            continue
+
+                        used_ins.add(p_in)
+                        for m in range(t_wc, t):
+                            squads[m] = [p_in if p == p_out else p for p in squads[m]]
+                            if m not in fh_internal_gws:
+                                lineups[m]['bench'] = [p_in if p == p_out else p for p in lineups[m]['bench']]
+                                absorbed_by_gw.setdefault(m, []).append(p_in)
+                            if banks.get(m) is not None:
+                                banks[m] = round(banks[m] + delta_before)
+                        if delta_after:
+                            for m in range(t, self.T + 1):
+                                if banks.get(m) is not None:
+                                    banks[m] = round(banks[m] + delta_after)
+                        break
+
+        # If an absorbed player on the bench in week `m` has higher expected points than
+        # a non-forced, non-captain starter of the same position in week `m`, swap them
+        # so the lineup never benches a higher-projected player of the same position.
+        lineup_weight = 1.0 - self.sub_probability
+        bench_weight = (11.0 * self.sub_probability) / 4.0 if self.sub_probability > 0 else 0.0
+        net_starter_weight = lineup_weight - bench_weight
+
+        for m, absorbed_pids in sorted(absorbed_by_gw.items()):
+            if m in fh_internal_gws or m == bb_internal_gw:
+                continue
+            actual_gw_m = self.start_gw + m - 1
+            forced_starters = self._forced_starter_ids_for_gw(actual_gw_m)
+            forced_bench = self._forced_bench_ids_for_gw(actual_gw_m)
+            cap_id = solution['captains'].get(m)
+
+            for p_in in absorbed_pids:
+                if p_in not in lineups[m]['bench'] or p_in in forced_bench:
+                    continue
+                if (p_in, actual_gw_m) not in (self.expected_points or {}):
+                    if self.club_gameweeks is None:
+                        continue
+                    club = self._club_of(p_in)
+                    if club is not None and actual_gw_m not in self.club_gameweeks.get(club, set()):
+                        continue
+                xp_in = self._effective_xp(p_in, actual_gw_m)
+                if self.hit_xp_threshold is not None and xp_in <= self.hit_xp_threshold:
+                    continue
+                pos = pos_map.get(p_in)
+                swappable_starters = [
+                    p_s for p_s in lineups[m]['starters']
+                    if pos_map.get(p_s) == pos
+                    and p_s not in forced_starters
+                    and p_s != cap_id
+                ]
+                if not swappable_starters:
+                    continue
+                worst_starter = min(swappable_starters, key=lambda p_s: self._effective_xp(p_s, actual_gw_m))
+                xp_worst = self._effective_xp(worst_starter, actual_gw_m)
+                if xp_in > xp_worst + 1e-6:
+                    lineups[m]['starters'] = [p_in if p == worst_starter else p for p in lineups[m]['starters']]
+                    lineups[m]['bench'] = [worst_starter if p == p_in else p for p in lineups[m]['bench']]
+                    solution['objective_value'] += net_starter_weight * (xp_in - xp_worst)
+
+        return bool(absorbed_by_gw)
