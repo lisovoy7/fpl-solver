@@ -7,4 +7,6 @@ scipy>=1.7.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 supabase>=2.0.0
-highspy>=1.7.0
+# Pinned: highspy 1.16.0 can hang past its time_limit on Cloud Run Linux x86_64
+# until the 900s request timeout kills the instance (observed on dev job 29e350d7).
+highspy==1.15.1
