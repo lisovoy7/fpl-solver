@@ -23,7 +23,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, Response
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 try:
     from supabase import create_client as _create_supabase
@@ -447,6 +447,58 @@ class RolledTransferEntry(BaseModel):
     count: int = Field(ge=0, le=5)
 
 
+class ForcedFormation(BaseModel):
+    """Optional starting-XI outfield formation constraint for the opening gameweek only.
+
+    Any subset of positions may be specified (e.g. `defenders=4` alone, or all three
+    `defenders=3, midfielders=5, forwards=2`). Unspecified positions keep standard FPL
+    lineup bounds and are chosen freely by the optimizer. Subsequent gameweeks (t >= 2)
+    are never constrained by this field."""
+    defenders: Optional[int] = Field(default=None, ge=3, le=5)
+    midfielders: Optional[int] = Field(default=None, ge=2, le=5)
+    forwards: Optional[int] = Field(default=None, ge=1, le=3)
+
+    @model_validator(mode="after")
+    def _validate_outfield_total(self) -> "ForcedFormation":
+        bounds = {"defenders": (3, 5), "midfielders": (2, 5), "forwards": (1, 3)}
+        provided = {
+            name: val
+            for name, val in (
+                ("defenders", self.defenders),
+                ("midfielders", self.midfielders),
+                ("forwards", self.forwards),
+            )
+            if val is not None
+        }
+        if len(provided) == 3:
+            total = sum(provided.values())
+            if total != 10:
+                raise ValueError(
+                    f"Forced formation outfield counts must sum to 10 (got "
+                    f"{self.defenders}-{self.midfielders}-{self.forwards} = {total})"
+                )
+        elif len(provided) == 2:
+            missing_name = next(k for k in bounds if k not in provided)
+            implied = 10 - sum(provided.values())
+            lo, hi = bounds[missing_name]
+            if not (lo <= implied <= hi):
+                raise ValueError(
+                    f"Forced formation leaves {implied} {missing_name}, outside FPL's "
+                    f"legal range ({lo}–{hi})"
+                )
+        return self
+
+    def to_position_dict(self) -> Optional[Dict[str, int]]:
+        out: Dict[str, int] = {}
+        if self.defenders is not None:
+            out["DEF"] = self.defenders
+        if self.midfielders is not None:
+            out["MID"] = self.midfielders
+        if self.forwards is not None:
+            out["FWD"] = self.forwards
+        return out or None
+
+
 class OptimizeRequest(BaseModel):
     """Input payload for the /api/optimize endpoint."""
     team_id: int
@@ -471,6 +523,8 @@ class OptimizeRequest(BaseModel):
     forced_squad: list[ForcedSquadEntry] = Field(default_factory=list)
     forced_captain: list[ForcedCaptainEntry] = Field(default_factory=list)
     forced_vice_captain: list[ForcedViceCaptainEntry] = Field(default_factory=list)
+    # Optional starting-XI formation constraint for the opening gameweek only (t == 1).
+    forced_formation: Optional[ForcedFormation] = None
     # "Never own this player." A player NOT in the current squad is dropped from the
     # candidate pool. A player the manager DOES own stays in the pool but is banned
     # inside the model, which forces a sale at the first legal transfer — removing an
@@ -1825,6 +1879,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     forced_squad_tuples = [(e.player, list(e.gameweeks)) for e in req.forced_squad if e.gameweeks] or None
     forced_captain_tuples = [(e.player, list(e.gameweeks)) for e in req.forced_captain if e.gameweeks] or None
     forced_vice_captain_tuples = [(e.player, list(e.gameweeks)) for e in req.forced_vice_captain if e.gameweeks] or None
+    forced_formation_dict = req.forced_formation.to_position_dict() if req.forced_formation else None
     fh_watchlist = [p for p in watchlist if p not in set(banned_owned) and p not in set(ineligible_owned)]
     fh_benefits: dict = {}
     if any(s["free_hit_gws"] for s in chip_scenarios):
@@ -1838,6 +1893,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             forced_captain_players=forced_captain_tuples,
             forced_vice_captain_players=forced_vice_captain_tuples,
             non_playing_players=non_playing_tuples,
+            forced_formation=forced_formation_dict,
         )
 
     policy = _solver_policy()
@@ -1897,6 +1953,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         "forced_squad": forced_squad_tuples,
         "forced_captain": forced_captain_tuples,
         "forced_vice_captain": forced_vice_captain_tuples,
+        "forced_formation": forced_formation_dict,
         "non_playing": non_playing_tuples,
         "banned_players": banned_owned,
         "no_transfer_gws": list(req.no_transfer_gws),
