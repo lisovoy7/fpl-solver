@@ -111,6 +111,7 @@ class FPLSolver:
         no_transfer_gws: Optional[List[int]] = None,
         rolled_transfers: Optional[List[tuple]] = None,
         wildcard_rate: float = 0.0,
+        forced_formation: Optional[Dict[str, int]] = None,
     ):
         """
         Initialize the FPL solver.
@@ -204,6 +205,13 @@ class FPLSolver:
             for gw, c in (rolled_transfers or []):
                 self.rolled_transfers[int(gw)] = max(self.rolled_transfers.get(int(gw), 0), int(c))
         self.wildcard_rate = wildcard_rate
+        # Exact starter count(s) for the opening gameweek (t == 1) only, keyed by
+        # position ("DEF" / "MID" / "FWD"). Unspecified positions keep standard FPL limits.
+        self.forced_formation: Dict[str, int] = {
+            pos: int(cnt)
+            for pos, cnt in (forced_formation or {}).items()
+            if pos in ("DEF", "MID", "FWD") and cnt is not None
+        }
         self._club_cache = None
         self._low_xp_starter_pairs = []
         self._wc_hit_offsets = {}
@@ -608,21 +616,22 @@ class FPLSolver:
             if p in forced_starters or self._effective_xp(p, actual_gw) > self.hit_xp_threshold:
                 valid_by_pos[pos] += 1
 
-        g = min(LINEUP_CONSTRAINTS['GK'][1], valid_by_pos['GK'])
-        d = min(LINEUP_CONSTRAINTS['DEF'][1], valid_by_pos['DEF'])
-        m = min(LINEUP_CONSTRAINTS['MID'][1], valid_by_pos['MID'])
-        f = min(LINEUP_CONSTRAINTS['FWD'][1], valid_by_pos['FWD'])
+        gw1_limits = self._gw1_lineup_limits()
+        g = min(gw1_limits['GK'][1], valid_by_pos['GK'])
+        d = min(gw1_limits['DEF'][1], valid_by_pos['DEF'])
+        m = min(gw1_limits['MID'][1], valid_by_pos['MID'])
+        f = min(gw1_limits['FWD'][1], valid_by_pos['FWD'])
 
         pos_shortage = (
-            max(0, LINEUP_CONSTRAINTS['GK'][0] - g)
-            + max(0, LINEUP_CONSTRAINTS['DEF'][0] - d)
-            + max(0, LINEUP_CONSTRAINTS['MID'][0] - m)
-            + max(0, LINEUP_CONSTRAINTS['FWD'][0] - f)
+            max(0, gw1_limits['GK'][0] - g)
+            + max(0, gw1_limits['DEF'][0] - d)
+            + max(0, gw1_limits['MID'][0] - m)
+            + max(0, gw1_limits['FWD'][0] - f)
         )
-        g_after = max(LINEUP_CONSTRAINTS['GK'][0], g)
-        d_after = max(LINEUP_CONSTRAINTS['DEF'][0], d)
-        m_after = max(LINEUP_CONSTRAINTS['MID'][0], m)
-        f_after = max(LINEUP_CONSTRAINTS['FWD'][0], f)
+        g_after = max(gw1_limits['GK'][0], g)
+        d_after = max(gw1_limits['DEF'][0], d)
+        m_after = max(gw1_limits['MID'][0], m)
+        f_after = max(gw1_limits['FWD'][0], f)
         total_shortage = pos_shortage + max(
             0, TOTAL_LINEUP_SIZE - (g_after + d_after + m_after + f_after)
         )
@@ -1144,6 +1153,19 @@ class FPLSolver:
             opening / 10, len(self.selling_discounts),
         )
 
+    def _gw1_lineup_limits(self) -> Dict[str, tuple]:
+        """Effective (min, max) starter limits for GW1 (`t == 1`), honouring any forced_formation."""
+        if not self.forced_formation:
+            return LINEUP_CONSTRAINTS
+        return {
+            pos: (
+                (self.forced_formation[pos], self.forced_formation[pos])
+                if pos in self.forced_formation
+                else bounds
+            )
+            for pos, bounds in LINEUP_CONSTRAINTS.items()
+        }
+
     def add_lineup_constraints(self) -> None:
         """Add lineup selection constraints.
 
@@ -1179,14 +1201,21 @@ class FPLSolver:
             )
             for position, (min_count, max_count) in LINEUP_CONSTRAINTS.items():
                 position_players = [p for p in players if player_position[p] == position]
-                self.prob += (
-                    pulp.lpSum([self.variables['y'][(p, t)] for p in position_players]) >= min_count,
-                    f"Min_{position}_{t}",
-                )
-                self.prob += (
-                    pulp.lpSum([self.variables['y'][(p, t)] for p in position_players]) <= max_count,
-                    f"Max_{position}_{t}",
-                )
+                if t == 1 and position in self.forced_formation:
+                    exact_count = self.forced_formation[position]
+                    self.prob += (
+                        pulp.lpSum([self.variables['y'][(p, t)] for p in position_players]) == exact_count,
+                        f"Forced_Formation_{position}_{t}",
+                    )
+                else:
+                    self.prob += (
+                        pulp.lpSum([self.variables['y'][(p, t)] for p in position_players]) >= min_count,
+                        f"Min_{position}_{t}",
+                    )
+                    self.prob += (
+                        pulp.lpSum([self.variables['y'][(p, t)] for p in position_players]) <= max_count,
+                        f"Max_{position}_{t}",
+                    )
             self.prob += (
                 pulp.lpSum([self.variables['c'][(p, t)] for p in players]) == 1,
                 f"One_Captain_{t}",

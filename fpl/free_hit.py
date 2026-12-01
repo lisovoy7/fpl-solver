@@ -344,6 +344,7 @@ def calculate_optimal_free_hit_squad(
     forced_vice_captain_players: Optional[List[Tuple[int, List[int]]]] = None,
     points_multiplier_override: Optional[List[Tuple[int, float]]] = None,
     non_playing_players: Optional[List[Tuple[int, List[int]]]] = None,
+    forced_formation: Optional[Dict[str, int]] = None,
 ) -> Dict:
     """
     Calculate optimal Free Hit squad for a gameweek.
@@ -457,6 +458,7 @@ def calculate_optimal_free_hit_squad(
         forced_squad_players=forced_squad_for_gw,
         forced_captain=forced_captain_for_gw,
         forced_vice_captain=forced_vice_captain_for_gw,
+        forced_formation=forced_formation,
     )
 
     if solution["status"] == "Optimal":
@@ -478,6 +480,7 @@ def _solve_free_hit_milp(
     forced_squad_players: Optional[List[int]] = None,
     forced_captain: Optional[int] = None,
     forced_vice_captain: Optional[int] = None,
+    forced_formation: Optional[Dict[str, int]] = None,
 ) -> Dict:
     """Solve the Free Hit MILP: maximize lineup points + captain bonus."""
     players = gw_data["element"].tolist()
@@ -517,8 +520,11 @@ def _solve_free_hit_milp(
     prob += pulp.lpSum([y[p] for p in players]) == TOTAL_LINEUP_SIZE
     for pos, (min_count, max_count) in LINEUP_CONSTRAINTS.items():
         pos_players = [p for p in players if positions[p] == pos]
-        prob += pulp.lpSum([y[p] for p in pos_players]) >= min_count
-        prob += pulp.lpSum([y[p] for p in pos_players]) <= max_count
+        if forced_formation and pos in forced_formation and forced_formation[pos] is not None:
+            prob += pulp.lpSum([y[p] for p in pos_players]) == int(forced_formation[pos])
+        else:
+            prob += pulp.lpSum([y[p] for p in pos_players]) >= min_count
+            prob += pulp.lpSum([y[p] for p in pos_players]) <= max_count
 
     # Lineup subset of squad
     for p in players:
@@ -640,6 +646,7 @@ def calculate_free_hit_benefits_for_horizon(
     forced_vice_captain_players: Optional[List[Tuple[int, List[int]]]] = None,
     points_multiplier_override: Optional[List[Tuple[int, float]]] = None,
     non_playing_players: Optional[List[Tuple[int, List[int]]]] = None,
+    forced_formation: Optional[Dict[str, int]] = None,
 ) -> Dict[int, Dict]:
     """
     Pre-calculate Free Hit benefits for all GWs in the planning horizon.
@@ -670,6 +677,7 @@ def calculate_free_hit_benefits_for_horizon(
                 forced_vice_captain_players=forced_vice_captain_players,
                 points_multiplier_override=points_multiplier_override,
                 non_playing_players=non_playing_players,
+                forced_formation=forced_formation if gw == start_gw else None,
             )
             fh_benefits[gw] = fh_result
             if fh_result["total_points"] > 0:
