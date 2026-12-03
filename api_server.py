@@ -71,8 +71,7 @@ CHIP_RESELECT_TOP_K = 3
 # with a returning starter), while leaving managers who already own them — or
 # who explicitly asked for them via extra_players / forced_lineup — completely
 # untouched with their normal predictions.
-# 31 = Ezri Konsa (Arsenal, rotation risk with Saliba).
-NO_BUY_PLAYERS: set[int] = {31}
+NO_BUY_PLAYERS: set[int] = set()
 
 # Per-player, per-gameweek explicit xP overrides (`{player_id: {gw: xp}}`).
 # Replaces only the listed gameweeks for that player; any gameweek not listed
@@ -80,6 +79,7 @@ NO_BUY_PLAYERS: set[int] = {31}
 # added to the solver's candidate pool so they are eligible to buy even if they
 # have not yet met the recent-starts threshold.
 # 6 = William Saliba (Arsenal): 0.5 in GW11, 0.6x of Gabriel (4) in GW12-38.
+# 31 = Ezri Konsa (Arsenal): 1.1x of Saliba (6) in GW14-38 (rotation risk with Saliba).
 # 40 = Morgan Rogers (Chelsea): 4.60 in GW13.
 # 154 = Cole Palmer (Chelsea): 4.70 in GW13.
 GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
@@ -89,6 +89,13 @@ GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
         23: 2.90, 24: 3.51, 25: 3.14, 26: 3.56, 27: 3.47, 28: 3.56,
         29: 3.47, 30: 3.56, 31: 3.14, 32: 3.44, 33: 3.47, 34: 3.44,
         35: 3.47, 36: 3.56, 37: 3.47, 38: 3.51,
+    },
+    31: {
+        14: 3.82, 15: 3.78, 16: 3.78,
+        17: 3.45, 18: 3.45, 19: 3.92, 20: 3.78, 21: 3.45, 22: 3.78,
+        23: 3.19, 24: 3.86, 25: 3.45, 26: 3.92, 27: 3.82, 28: 3.92,
+        29: 3.82, 30: 3.92, 31: 3.45, 32: 3.78, 33: 3.82, 34: 3.78,
+        35: 3.82, 36: 3.92, 37: 3.82, 38: 3.86,
     },
     40: {13: 4.60},
     154: {13: 4.70},
