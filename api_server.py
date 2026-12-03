@@ -1360,6 +1360,12 @@ def _format_solution(
                 for idx, pid in enumerate(bench_ids)
             ]
 
+        paid_transfers = int(transfers.get("paid_transfers", 0))
+        # Net expected points for the gameweek: deduct FPL's -4 per paid transfer so
+        # per-GW totals match the "-X hit included" UI label and sum cleanly to the
+        # net horizon total. (FPL_TRANSFER_COST is negative, -4.0.)
+        net_gw_pts = gw_pts + FPL_TRANSFER_COST * paid_transfers
+
         gw_entry = {
             "gw": gw,
             "transfers_in": [_player_info(bootstrap, pid) for pid in real_in],
@@ -1369,9 +1375,9 @@ def _format_solution(
             "bench": bench,
             "captain": _player_info(bootstrap, captain_id) if captain_id else None,
             "vice_captain": _player_info(bootstrap, vice_captain_id) if vice_captain_id else None,
-            "expected_points": round(gw_pts, 1),
+            "expected_points": round(net_gw_pts, 1),
             "free_transfers_available": int(transfers.get("available_transfers", 0)),
-            "paid_transfers": int(transfers.get("paid_transfers", 0)),
+            "paid_transfers": paid_transfers,
             # Cash left after this gameweek's moves, in £m. A planning figure, not a
             # forecast: the pipeline holds prices still for the whole horizon, so this is
             # what the manager would have left if nobody's price moved between now and
@@ -2232,6 +2238,10 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
                                "selection_points": selection_points}
 
     if not best_result:
+        if any(r.get("status") == "time_limited" for r in raw_results):
+            raise ValueError(
+                f"Optimizer timed out after {req.time_limit_per_scenario}s before finding a verified plan"
+            )
         raise ValueError("No feasible solution found")
 
     on_progress("finalising")

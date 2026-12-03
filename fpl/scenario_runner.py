@@ -144,17 +144,22 @@ def _solve_scenario(scenario: Dict, ctx: Dict) -> Dict:
 
     solver.build_model()
     if not solver.solve(time_limit=ctx["time_limit"], mip_gap=ctx.get("mip_gap")):
-        # HiGHS returning nothing is not proof the scenario is infeasible — it may just
-        # have found no incumbent inside the limit. CBC is the engine this model was
-        # tuned on for months, so give it one go rather than drop the scenario. A
-        # proven infeasibility (-1) would fail identically under CBC, so it is skipped.
-        if solver.solver_name.upper() != "HIGHS" or solver.prob.status == pulp.LpStatusInfeasible:
+        if solver.prob.status == pulp.LpStatusInfeasible:
             return {"scenario": scenario, "status": "infeasible"}
-        logger.warning("HiGHS found no solution for %s (status %s); retrying with CBC",
-                       scenario.get("name"), pulp.LpStatus[solver.prob.status])
-        solver.solver_name = "CBC"
-        if not solver.solve(time_limit=ctx["time_limit"]):
-            return {"scenario": scenario, "status": "infeasible"}
+        logger.warning(
+            "Solver timed out with no solution for %s (status %s, limit %ss)",
+            scenario.get("name"), pulp.LpStatus[solver.prob.status], ctx["time_limit"],
+        )
+        return {"scenario": scenario, "status": "time_limited"}
+
+    if not solver.proven_optimal:
+        # Reject any time-limited incumbent outright rather than trying to guess whether
+        # an unfinished draft is reasonable (bad transfers/chips can hide behind 0 hits).
+        logger.warning(
+            "Solver hit %ss time limit for %s without reaching target gap — rejecting unfinished draft",
+            ctx["time_limit"], scenario.get("name"),
+        )
+        return {"scenario": scenario, "status": "time_limited"}
 
     solution = solver.extract_solution()
     return {
