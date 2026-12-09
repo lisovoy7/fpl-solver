@@ -471,6 +471,11 @@ def calculate_optimal_free_hit_squad(
     return solution
 
 
+FH_BENCH_GK_WEIGHT = 0.05
+FH_BENCH_TOP2_OUTFIELD_WEIGHT = 0.10
+FH_BENCH_TOP_OUTFIELD_COUNT = 2
+
+
 def _solve_free_hit_milp(
     gw_data: pd.DataFrame,
     budget: float,
@@ -481,8 +486,10 @@ def _solve_free_hit_milp(
     forced_captain: Optional[int] = None,
     forced_vice_captain: Optional[int] = None,
     forced_formation: Optional[Dict[str, int]] = None,
+    bench_gk_weight: float = FH_BENCH_GK_WEIGHT,
+    bench_top2_outfield_weight: float = FH_BENCH_TOP2_OUTFIELD_WEIGHT,
 ) -> Dict:
-    """Solve the Free Hit MILP: maximize lineup points + captain bonus."""
+    """Solve the Free Hit MILP: maximize lineup + captain + weighted bench cover."""
     players = gw_data["element"].tolist()
     positions = gw_data.set_index("element")["position"].to_dict()
     costs = gw_data.set_index("element")["value"].to_dict()
@@ -490,16 +497,33 @@ def _solve_free_hit_milp(
     teams = gw_data.set_index("element")["player_team_id"].to_dict()
     names = gw_data.set_index("element")["name"].to_dict()
 
+    gk_players = [p for p in players if positions[p] == "GK"]
+    outfield_players = [p for p in players if positions[p] != "GK"]
+
     prob = pulp.LpProblem("FreeHit_Squad_Optimization", pulp.LpMaximize)
 
     x = pulp.LpVariable.dicts("squad", players, cat="Binary")
     y = pulp.LpVariable.dicts("lineup", players, cat="Binary")
     c = pulp.LpVariable.dicts("captain", players, cat="Binary")
-
-    # Objective: lineup points + captain bonus (captain counts double)
-    prob += pulp.lpSum(
-        [points[p] * y[p] + points[p] * c[p] for p in players]
+    b_top = (
+        pulp.LpVariable.dicts("fh_top_bench", outfield_players, cat="Binary")
+        if bench_top2_outfield_weight > 0
+        else {}
     )
+
+    # Objective: lineup points + captain bonus + bench cover weights
+    # (bench GK at 5%, top 2 outfield subs at 10% each; 3rd outfield sub at 0%).
+    obj_terms = [points[p] * y[p] + points[p] * c[p] for p in players]
+    if bench_gk_weight > 0:
+        obj_terms.extend(
+            bench_gk_weight * points[p] * (x[p] - y[p]) for p in gk_players
+        )
+    if bench_top2_outfield_weight > 0:
+        obj_terms.extend(
+            bench_top2_outfield_weight * points[p] * b_top[p]
+            for p in outfield_players
+        )
+    prob += pulp.lpSum(obj_terms)
 
     # Squad size and composition
     prob += pulp.lpSum([x[p] for p in players]) == TOTAL_SQUAD_SIZE
@@ -534,6 +558,12 @@ def _solve_free_hit_milp(
     prob += pulp.lpSum([c[p] for p in players]) == 1
     for p in players:
         prob += c[p] <= y[p]
+
+    # Top-2 outfield bench subs (only bench outfielders can be counted)
+    if bench_top2_outfield_weight > 0:
+        for p in outfield_players:
+            prob += b_top[p] <= x[p] - y[p]
+        prob += pulp.lpSum([b_top[p] for p in outfield_players]) <= FH_BENCH_TOP_OUTFIELD_COUNT
 
     # Forced lineup
     for p in forced_players:
@@ -589,7 +619,9 @@ def _solve_free_hit_milp(
                 if other_starters
                 else None
             )
-        total_points = pulp.value(prob.objective)
+        # Keep reported total_points as pure starting XI + captain expected points
+        # so Free Hit bench weights never inflate FH vs non-FH scenario comparisons.
+        total_points = float(sum(points[p] for p in lineup) + points[captain])
         squad_cost = sum(costs[p] for p in squad)
 
         squad_details: Dict[str, List[Dict]] = {}
