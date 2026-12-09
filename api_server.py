@@ -1331,15 +1331,26 @@ def _format_solution(
                 for p in fh_players
                 if p.get("is_starter")
             ]
+            fh_bench_gk = [
+                p for p in fh_squad.get("GK", []) if not p.get("is_starter")
+            ]
+            fh_bench_outfield = sorted(
+                [
+                    p
+                    for pos in ["DEF", "MID", "FWD"]
+                    for p in fh_squad.get(pos, [])
+                    if not p.get("is_starter")
+                ],
+                key=lambda p: p.get("points", 0),
+                reverse=True,
+            )
             bench = [
                 {
                     **_player_info(bootstrap, p["element"]),
                     "expected_points": round(p.get("points", 0), 1),
                     "bench_order": idx + 1,
                 }
-                for idx, p in enumerate(
-                    [p for p in fh_players if not p.get("is_starter")]
-                )
+                for idx, p in enumerate(fh_bench_gk + fh_bench_outfield)
             ]
         else:
             starters = [
