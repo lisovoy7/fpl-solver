@@ -125,6 +125,8 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
     solver.set_chip_state(
         wildcard_first_half=halves[0] if halves else ctx["wildcard_first_half"],
         wildcard_second_half=halves[1] if halves else ctx["wildcard_second_half"],
+        bench_boost_first_half=ctx.get("bench_boost_first_half", 1),
+        bench_boost_second_half=ctx.get("bench_boost_second_half", 1),
     )
     return solver
 

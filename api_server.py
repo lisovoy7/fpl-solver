@@ -1848,23 +1848,16 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         if req.force_triple_captain_gw is None or req.force_triple_captain_gw <= first_half_end:
             triple_captain_used_second_half = 1
 
-    # Neither chip changes anything about the plan except which GW it lands
-    # on relative to its own already-solved lineup (Triple Captain exactly;
-    # Bench Boost approximately — see find_best_bench_boost_gw). So solve
-    # FH-only with both off, then score+place both post-hoc instead of
-    # multiplying either into the scenario count. Skipped per-half when that
-    # half's chip is forced or already spent.
-    defer_bb_first = (
-        req.use_chips
-        and bench_boost_used_first_half < 1
-        and (req.force_bench_boost_gw is None or req.force_bench_boost_gw > first_half_end)
-    )
-    defer_bb_second = (
-        req.use_chips
-        and bench_boost_used_second_half < 1
-        and (req.force_bench_boost_gw is None or req.force_bench_boost_gw <= first_half_end)
-    )
-    defer_bench_boost = defer_bb_first or defer_bb_second
+    # Bench Boost is a decision variable inside the MILP (just like Wildcard),
+    # so generate_chip_scenarios does not enumerate BB weeks — only forced BB is
+    # passed in, and unforced BB availability travels via solver_ctx's
+    # bench_boost_first_half / bench_boost_second_half.
+    # Triple Captain is still placed post-hoc (exact, since the multiplier is
+    # uniform across players and cannot change who is captained).
+    defer_bench_boost = False
+    if not req.use_chips:
+        bench_boost_used_first_half = 1
+        bench_boost_used_second_half = 1
 
     defer_tc_first = (
         req.use_chips
@@ -1885,8 +1878,8 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             start_gw=current_gw, planning_horizon=horizon,
             free_hits_used_first_half=free_hits_used_first_half,
             free_hits_used_second_half=free_hits_used_second_half,
-            bench_boost_used_first_half=1 if defer_bb_first else bench_boost_used_first_half,
-            bench_boost_used_second_half=1 if defer_bb_second else bench_boost_used_second_half,
+            bench_boost_used_first_half=1,
+            bench_boost_used_second_half=1,
             triple_captain_used_first_half=1 if defer_tc_first else triple_captain_used_first_half,
             triple_captain_used_second_half=1 if defer_tc_second else triple_captain_used_second_half,
             force_free_hit_gw=req.force_free_hit_gw,
@@ -1995,6 +1988,8 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         "free_transfers": req.free_transfers,
         "wildcard_first_half": wildcard_first_half,
         "wildcard_second_half": wildcard_second_half,
+        "bench_boost_first_half": bench_boost_used_first_half,
+        "bench_boost_second_half": bench_boost_used_second_half,
         "time_limit": req.time_limit_per_scenario,
         "solver_name": req.solver.upper(),
         "mip_gap": req.mip_gap,
@@ -2023,8 +2018,19 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             for tr in (raw["solution"].get("transfers") or {}).values()
         )
         hit_offset = (FPL_TRANSFER_COST - TRANSFER_PENALTY_POINTS) * paid_total
-        return {"scenario_name": scenario["name"], "free_hit_gws": scenario["free_hit_gws"],
-                "bench_boost_gw": scenario["bench_boost_gw"], "solution": raw["solution"],
+        bb_gws_in_sol = [
+            current_gw + t - 1
+            for t, c in (raw["solution"].get("chips") or {}).items()
+            if "bench_boost" in c
+        ]
+        bb_gw_chosen = bb_gws_in_sol[0] if bb_gws_in_sol else scenario["bench_boost_gw"]
+        scen_name = scenario["name"]
+        for g in bb_gws_in_sol:
+            tag = f"BB GW{g}"
+            if tag not in scen_name:
+                scen_name = f"{scen_name} | {tag}"
+        return {"scenario_name": scen_name, "free_hit_gws": scenario["free_hit_gws"],
+                "bench_boost_gw": bb_gw_chosen, "solution": raw["solution"],
                 "squad_points": raw["squad_points"], "scenario": scenario,
                 "total_points": raw["base_points"] + fh_total,
                 "selection_points": raw["base_points"] + fh_total + hit_offset - fh_pen}
@@ -2114,6 +2120,11 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             for t, tr in result["solution"]["transfers"].items()
             if tr.get("wildcard_active")
         ]
+        bb_gws_active = [
+            current_gw + t - 1
+            for t, c in (result["solution"].get("chips") or {}).items()
+            if "bench_boost" in c
+        ]
         forced_bb = result["scenario"]["bench_boost_gw"]
         forced_tc = result["scenario"]["triple_captain_gw"]
 
@@ -2129,16 +2140,16 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
                 sub_probability=0.0,
             )
         else:
-            # Already baked into this scenario's own full solve (forced, or
-            # not available to defer in the first place) — nothing to add.
-            bb_gw = forced_bb if forced_bb != -1 else None
+            # Already baked into this scenario's own full solve (chosen inside
+            # the MILP, forced, or not available in the first place) — nothing to add.
+            bb_gw = bb_gws_active[0] if bb_gws_active else (forced_bb if forced_bb != -1 else None)
             bb_bonus = 0.0
 
         if defer_triple_captain:
             tc_gw, tc_bonus = find_best_triple_captain_gw(
                 captains_by_t=result["solution"]["captains"],
                 expected_points=result["squad_points"],
-                wildcard_gws=wildcard_gws + ([forced_bb] if forced_bb != -1 else []) + ([forced_tc] if forced_tc != -1 else []),
+                wildcard_gws=wildcard_gws + bb_gws_active + ([forced_bb] if forced_bb != -1 else []) + ([forced_tc] if forced_tc != -1 else []),
                 start_gw=current_gw, horizon=horizon,
                 free_hit_gws=result["free_hit_gws"],
                 bench_boost_gw=bb_gw if bb_gw is not None else -1,
@@ -2162,9 +2173,11 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         chips = {t: list(c) for t, c in result["solution"]["chips"].items()}
         for gw, chip in ((bb_gw, "bench_boost"), (tc_gw, "triple_captain")):
             if gw is not None and gw != result["scenario"].get(f"{chip}_gw"):
-                chips[gw - current_gw + 1].append(chip)
-        parts = [f"BB GW{bb_gw}"] if bb_gw is not None else []
-        parts += [f"TC GW{tc_gw}"] if tc_gw is not None else []
+                t_chip = gw - current_gw + 1
+                if chip not in chips.get(t_chip, []):
+                    chips.setdefault(t_chip, []).append(chip)
+        parts = [f"BB GW{bb_gw}"] if (bb_gw is not None and f"BB GW{bb_gw}" not in result["scenario_name"]) else []
+        parts += [f"TC GW{tc_gw}"] if (tc_gw is not None and f"TC GW{tc_gw}" not in result["scenario_name"]) else []
         name = " | ".join([result["scenario_name"], *parts])
         scenario = {
             **result["scenario"], "name": name,

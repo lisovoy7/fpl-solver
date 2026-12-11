@@ -581,19 +581,14 @@ def main() -> None:
     if args.force_bench_boost_gw is not None:
         force_bench_boost_gw = args.force_bench_boost_gw
 
-    # Neither chip changes anything about the plan except which GW it lands on
-    # relative to its own already-solved lineup (Triple Captain exactly — the
-    # multiplier is uniform across players, so it can't change who's
-    # captained; Bench Boost approximately — see find_best_bench_boost_gw). So
-    # instead of multiplying either into the FH x BB scenario count, solve
-    # FH-only with both off, then score+place both post-hoc. Skipped per-chip
-    # when that chip is forced (already pinned) or fully spent (nothing left
-    # to place).
-    defer_bench_boost = (
-        not args.no_chips
-        and force_bench_boost_gw is None
-        and (bench_boost_used_first_half < 1 or bench_boost_used_second_half < 1)
-    )
+    # Bench Boost is a decision variable inside the MILP (just like Wildcard),
+    # so generate_chip_scenarios does not enumerate BB weeks — only forced BB is
+    # passed in, and unforced BB availability travels via solver_ctx's
+    # bench_boost_first_half / bench_boost_second_half.
+    defer_bench_boost = False
+    if args.no_chips:
+        bench_boost_used_first_half = 1
+        bench_boost_used_second_half = 1
     defer_triple_captain = (
         not args.no_chips
         and force_triple_captain_gw is None
@@ -610,8 +605,8 @@ def main() -> None:
             planning_horizon=horizon,
             free_hits_used_first_half=free_hits_used_first_half,
             free_hits_used_second_half=free_hits_used_second_half,
-            bench_boost_used_first_half=1 if defer_bench_boost else bench_boost_used_first_half,
-            bench_boost_used_second_half=1 if defer_bench_boost else bench_boost_used_second_half,
+            bench_boost_used_first_half=1,
+            bench_boost_used_second_half=1,
             triple_captain_used_first_half=1 if defer_triple_captain else triple_captain_used_first_half,
             triple_captain_used_second_half=1 if defer_triple_captain else triple_captain_used_second_half,
             force_free_hit_gw=force_free_hit_gw,
@@ -685,6 +680,8 @@ def main() -> None:
         "free_transfers": free_transfers,
         "wildcard_first_half": wildcard_first_half,
         "wildcard_second_half": wildcard_second_half,
+        "bench_boost_first_half": bench_boost_used_first_half,
+        "bench_boost_second_half": bench_boost_used_second_half,
         "time_limit": time_limit,
         "mip_gap": solver_params.get("mip_gap"),
         "bank": initial_bank,
@@ -715,11 +712,22 @@ def main() -> None:
             for gw in scenario["free_hit_gws"]
         )
         total_points = raw["base_points"] + fh_total
+        bb_gws_in_sol = [
+            current_gw + t - 1
+            for t, c in (raw["solution"].get("chips") or {}).items()
+            if "bench_boost" in c
+        ]
+        bb_gw_chosen = bb_gws_in_sol[0] if bb_gws_in_sol else scenario["bench_boost_gw"]
+        scen_name = scenario["name"]
+        for g in bb_gws_in_sol:
+            tag = f"BB GW{g}"
+            if tag not in scen_name:
+                scen_name = f"{scen_name} | {tag}"
 
         result = {
-            "scenario_name": scenario["name"],
+            "scenario_name": scen_name,
             "free_hit_gws": scenario["free_hit_gws"],
-            "bench_boost_gw": scenario["bench_boost_gw"],
+            "bench_boost_gw": bb_gw_chosen,
             "triple_captain_gw": scenario["triple_captain_gw"],
             "base_points": raw["base_points"],
             "free_hit_benefit": fh_total,
