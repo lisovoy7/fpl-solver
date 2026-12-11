@@ -440,6 +440,8 @@ class FPLSolver:
         self,
         wildcard_first_half: int = 0,
         wildcard_second_half: int = 0,
+        bench_boost_first_half: int = 1,
+        bench_boost_second_half: int = 1,
     ) -> None:
         """
         Set the current state of chip usage by half-season.
@@ -447,13 +449,25 @@ class FPLSolver:
         Args:
             wildcard_first_half: Wildcards used in first half (GW 1-19).
             wildcard_second_half: Wildcards used in second half (GW 20-38).
+            bench_boost_first_half: Bench Boosts used in first half (GW 1-19).
+                Defaults to 1 (unavailable) for backward compatibility unless
+                explicitly enabled by the caller or pinned via `bench_boost_gw`.
+            bench_boost_second_half: Bench Boosts used in second half (GW 20-38).
+                Defaults to 1 (unavailable) unless explicitly enabled.
         """
         self.chips_used = {
             'wildcard_first_half': wildcard_first_half,
             'wildcard_second_half': wildcard_second_half,
+            'bench_boost_first_half': bench_boost_first_half,
+            'bench_boost_second_half': bench_boost_second_half,
         }
 
-        logger.debug("Chip state set: first half wildcards %d/1, second half %d/1", wildcard_first_half, wildcard_second_half)
+        logger.debug(
+            "Chip state set: first half wildcards %d/1, second half %d/1, "
+            "first half BB %d/1, second half BB %d/1",
+            wildcard_first_half, wildcard_second_half,
+            bench_boost_first_half, bench_boost_second_half,
+        )
 
     def create_decision_variables(self) -> None:
         """Create all MILP decision variables."""
@@ -514,6 +528,16 @@ class FPLSolver:
             cat='Integer',
         )
         variables['wildcard'] = pulp.LpVariable.dicts("wildcard", gameweeks, cat='Binary')
+        variables['bench_boost'] = pulp.LpVariable.dicts("bench_boost", gameweeks, cat='Binary')
+        # Upper-bounded at creation so even a partial model that calls create_objective
+        # without add_chip_constraints (e.g. unit tests) is never unbounded.
+        variables['bench_boost_points'] = pulp.LpVariable.dicts(
+            "bench_boost_points",
+            gameweeks,
+            lowBound=0,
+            upBound=200,
+            cat='Continuous',
+        )
         # Cash in hand at the end of each gameweek. Continuous and floored at zero, which
         # is the whole budget rule: every purchase has to be funded out of the bank plus
         # what that gameweek's sales raised. Continuous rather than integer on purpose —
@@ -702,14 +726,13 @@ class FPLSolver:
             )
 
         if self.bench_boost_gw > 0:
-            logger.debug("Bench Boost enabled for GW %d", self.bench_boost_gw)
+            logger.debug("Bench Boost forced for GW %d", self.bench_boost_gw)
 
         if self.triple_captain_gw > 0:
             logger.debug("Triple Captain enabled for GW %d", self.triple_captain_gw)
 
         for t in gameweeks:
             actual_gw = self.start_gw + t - 1
-            is_bench_boost_gw = actual_gw == self.bench_boost_gw
             is_triple_captain_gw = actual_gw == self.triple_captain_gw
             is_fh_gw = actual_gw in self.free_hit_gws
             forced_starters = self._forced_starter_ids_for_gw(actual_gw)
@@ -739,17 +762,11 @@ class FPLSolver:
 
                 objective_terms.append(lineup_weight * E_pt * self.variables['c'][(p, t)])
 
-                if is_bench_boost_gw:
-                    objective_terms.append(lineup_complement * E_pt * self.variables['y'][(p, t)])
-                    objective_terms.append(
-                        bench_complement * E_pt * (self.variables['x'][(p, t)] - self.variables['y'][(p, t)])
-                    )
-                    objective_terms.append(lineup_complement * E_pt * self.variables['c'][(p, t)])
-
                 if is_triple_captain_gw:
                     objective_terms.append(lineup_weight * E_pt * self.variables['c'][(p, t)])
-                    if is_bench_boost_gw:
-                        objective_terms.append(lineup_complement * E_pt * self.variables['c'][(p, t)])
+
+            if 'bench_boost_points' in self.variables and t in self.variables['bench_boost_points']:
+                objective_terms.append(self.variables['bench_boost_points'][t])
 
         gw1_wc_offset = self._gw1_wildcard_offset()
         if gw1_wc_offset != 0.0 and 1 in self.variables.get('wildcard', {}):
@@ -1830,6 +1847,14 @@ class FPLSolver:
 
         wc_used_first = chips_used.get('wildcard_first_half', 0)
         wc_used_second = chips_used.get('wildcard_second_half', 0)
+        bb_used_first = chips_used.get('bench_boost_first_half', 1)
+        bb_used_second = chips_used.get('bench_boost_second_half', 1)
+        # Pinned bench_boost_gw overrides half availability for that half
+        if self.bench_boost_gw > 0:
+            if self.bench_boost_gw <= CHIP_WINDOWS['first_half'][1]:
+                bb_used_first = 0
+            else:
+                bb_used_second = 0
 
         blocked_internal = {
             gw - self.start_gw + 1
@@ -1893,14 +1918,101 @@ class FPLSolver:
                         )
                 logger.debug("  Wildcard forced on GW %d", self.force_wildcard_gw)
 
+        # Bench Boost decision variables and half-season / single-chip-per-GW constraints
+        players = self.players['element'].tolist()
+        expected_points = getattr(self, 'expected_points', {})
+        lineup_weight = 1.0 - self.sub_probability
+        bench_weight = (11.0 * self.sub_probability) / 4.0
+        lineup_complement = self.sub_probability
+        bench_complement = 1.0 - bench_weight
+
+        bb_blocked_internal = {
+            gw - self.start_gw + 1
+            for gw in ([self.triple_captain_gw] + list(self.free_hit_gws))
+            if gw and gw > 0
+        }
+
+        if first_half_gws:
+            remaining_bb_first = max(0, 1 - bb_used_first)
+            self.prob += (
+                pulp.lpSum([self.variables['bench_boost'][t] for t in first_half_gws]) <= remaining_bb_first,
+                "Max_BenchBoost_First_Half",
+            )
+
+        if second_half_gws:
+            remaining_bb_second = max(0, 1 - bb_used_second)
+            self.prob += (
+                pulp.lpSum([self.variables['bench_boost'][t] for t in second_half_gws]) <= remaining_bb_second,
+                "Max_BenchBoost_Second_Half",
+            )
+
         if self.bench_boost_gw > 0:
             bb_internal = self.bench_boost_gw - self.start_gw + 1
             if 1 <= bb_internal <= self.T:
                 self.prob += (
-                    self.variables['wildcard'][bb_internal] == 0,
-                    f"No_Wildcard_BenchBoost_GW{self.bench_boost_gw}",
+                    self.variables['bench_boost'][bb_internal] == 1,
+                    f"Force_BenchBoost_GW{self.bench_boost_gw}",
                 )
-                logger.debug("  Wildcard blocked in GW %d (Bench Boost)", self.bench_boost_gw)
+                same_half_bb = (
+                    first_half_gws
+                    if self.bench_boost_gw <= CHIP_WINDOWS['first_half'][1]
+                    else second_half_gws
+                )
+                for t in same_half_bb:
+                    if t != bb_internal:
+                        self.prob += (
+                            self.variables['bench_boost'][t] == 0,
+                            f"No_BenchBoost_Other_GW{self.start_gw + t - 1}",
+                        )
+                logger.debug("  Bench Boost forced on GW %d", self.bench_boost_gw)
+
+        for t in gameweeks:
+            actual_gw = self.start_gw + t - 1
+            if t in bb_blocked_internal:
+                self.prob += (
+                    self.variables['bench_boost'][t] == 0,
+                    f"No_BenchBoost_Blocked_GW{actual_gw}",
+                )
+            self.prob += (
+                self.variables['wildcard'][t] + self.variables['bench_boost'][t] <= 1,
+                f"AtMost_One_Chip_WC_BB_{t}",
+            )
+
+            # Linearise bench_boost_points[t] = bench_boost[t] * extra_points_from_bb(t)
+            pts_list = sorted(
+                [self._effective_xp(p, actual_gw) for p in players if (p, actual_gw) in expected_points],
+                reverse=True,
+            )
+            top4_sum = sum(pts_list[:4])
+            top11_sum = sum(pts_list[:11])
+            cap_max = pts_list[0] if pts_list else 0.0
+            tc_mult = 2.0 if actual_gw == self.triple_captain_gw else 1.0
+            M_bb = max(
+                0.0,
+                bench_complement * top4_sum + lineup_complement * (top11_sum + tc_mult * cap_max),
+            )
+            bb_extra_terms = []
+            for p in players:
+                if (p, actual_gw) not in expected_points:
+                    continue
+                E_pt = self._effective_xp(p, actual_gw)
+                if E_pt <= 0:
+                    continue
+                bb_extra_terms.append(
+                    bench_complement * E_pt * (self.variables['x'][(p, t)] - self.variables['y'][(p, t)])
+                )
+                if lineup_complement != 0.0:
+                    bb_extra_terms.append(lineup_complement * E_pt * self.variables['y'][(p, t)])
+                    bb_extra_terms.append(tc_mult * lineup_complement * E_pt * self.variables['c'][(p, t)])
+
+            self.prob += (
+                self.variables['bench_boost_points'][t] <= pulp.lpSum(bb_extra_terms),
+                f"BenchBoost_Points_Expr_{t}",
+            )
+            self.prob += (
+                self.variables['bench_boost_points'][t] <= M_bb * self.variables['bench_boost'][t],
+                f"BenchBoost_Points_Active_{t}",
+            )
 
         if self.triple_captain_gw > 0:
             tc_internal = self.triple_captain_gw - self.start_gw + 1
@@ -2303,7 +2415,9 @@ class FPLSolver:
             if _on(self.variables['wildcard'][t]):
                 chips_used.append('wildcard')
             actual_gw = self.start_gw + t - 1
-            if actual_gw == self.bench_boost_gw:
+            if actual_gw == self.bench_boost_gw or (
+                'bench_boost' in self.variables and _on(self.variables['bench_boost'][t])
+            ):
                 chips_used.append('bench_boost')
             if actual_gw == self.triple_captain_gw:
                 chips_used.append('triple_captain')
@@ -2342,11 +2456,12 @@ class FPLSolver:
             for gw in self.free_hit_gws
             if 1 <= gw - self.start_gw + 1 <= self.T
         }
-        bb_internal_gw = (
-            self.bench_boost_gw - self.start_gw + 1
-            if self.bench_boost_gw > 0 and 1 <= self.bench_boost_gw - self.start_gw + 1 <= self.T
-            else -1
-        )
+        bb_internal_gws = {
+            t
+            for t in gameweeks
+            if (self.bench_boost_gw > 0 and self.start_gw + t - 1 == self.bench_boost_gw)
+            or ('bench_boost' in self.variables and _on(self.variables['bench_boost'][t]))
+        }
         pos_map = dict(zip(self.players['element'], self.players['position']))
         buy_price = {int(p): float(v) for p, v in zip(self.players['element'], self.players['value'])}
         sell_price = self.sale_prices()
@@ -2364,7 +2479,7 @@ class FPLSolver:
                     break
                 if t in fh_internal_gws:
                     continue
-                if any(m == bb_internal_gw for m in range(t_wc, t)):
+                if any(m in bb_internal_gws for m in range(t_wc, t)):
                     break
 
                 outs_t = [p for p in squads[t - 1] if p not in squads[t]]
@@ -2474,7 +2589,7 @@ class FPLSolver:
         net_starter_weight = lineup_weight - bench_weight
 
         for m, absorbed_pids in sorted(absorbed_by_gw.items()):
-            if m in fh_internal_gws or m == bb_internal_gw:
+            if m in fh_internal_gws or m in bb_internal_gws:
                 continue
             actual_gw_m = self.start_gw + m - 1
             forced_starters = self._forced_starter_ids_for_gw(actual_gw_m)
