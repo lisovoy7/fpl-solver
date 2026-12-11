@@ -1,0 +1,40 @@
+fpl/solver.py
+  s_8d7649c7acea37::t_14f0eb859a7c64 1850-1857,1921-1922,1924-1948,1953-1959,1961-1982,1984-1995,1997-2015
+  s_8d7649c7acea37::t_47868d9da8d0e7 2592
+  s_8d7649c7acea37::t_2ba6da88157480 531,534-537,539-540
+  s_8d7649c7acea37::t_9a0105c8b0d57c 443-444,452-456,461-462,465-470
+  s_8d7649c7acea37::t_bd859795f755da 1923,1983,1996
+  s_8d7649c7acea37::t_60868477435d8e 532-533,538
+  s_8d7649c7acea37::t_ce533227053801 729,767-769
+  s_8d7649c7acea37::t_4f6551595dcbc5 2418-2420,2459-2464,2482
+fpl/scenario_runner.py
+  s_8d7649c7acea37::t_fa2dc3931b5c54 128-129
+tests/test_non_playing_bench_boost.py
+  s_8d7649c7acea37::t_89769545a2461a 172-233
+api_server.py
+  s_8d7649c7acea37::t_3847c46d7f3757 1851-1860,1881-1882
+  s_8d7649c7acea37::t_44f1d8919ed77f 1991-1992
+  s_8d7649c7acea37::t_4c6a66ad4374f1 2123-2127,2143-2145,2152
+  s_8d7649c7acea37::t_cbab3584f54241 2021-2033
+  s_8d7649c7acea37::t_757ea781510191 2176-2180
+run.py
+  s_8d7649c7acea37::t_9549b1820799d5 584-591,608-609
+  s_8d7649c7acea37::t_1d46a3cbe310b6 715-725,728,730
+  s_8d7649c7acea37::t_cfe16feb8142f0 683-684
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "618268f361f5c0182ec67335f701279d7cc26249",
+  "prompts": {},
+  "sessions": {
+    "s_8d7649c7acea37": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "c5781d49-7e99-4b52-b2df-c88f29e5f852",
+        "model": "gemini-4-argon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
