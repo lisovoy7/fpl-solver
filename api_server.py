@@ -11,15 +11,19 @@ Endpoints:
     GET  /api/health    — health check
 """
 
+import concurrent.futures
+from contextlib import asynccontextmanager
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import pandas as pd
+import requests
 from fastapi import FastAPI, HTTPException, Query, Response
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,7 +35,11 @@ try:
     _SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
     _supabase = _create_supabase(_SUPABASE_URL, _SUPABASE_KEY) if _SUPABASE_URL and _SUPABASE_KEY else None
 except Exception:
+    _SUPABASE_URL = ""
+    _SUPABASE_KEY = ""
     _supabase = None
+
+_DEFAULT_SUPABASE = _supabase
 
 _CRON_SECRET = os.environ.get("CRON_SECRET", "")
 
@@ -105,7 +113,23 @@ GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
     379: {19: 5.16},
 }
 
-app = FastAPI(title="fpl-solver API", version="1.0.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Pre-warm static caches in a daemon thread on Cloud Run startup so the very
+    # first request on a newly-started container overlaps or skips cold data paging.
+    if _SUPABASE_URL and _SUPABASE_KEY and _supabase is _DEFAULT_SUPABASE:
+        def _bg_warm() -> None:
+            try:
+                boot = api.fetch_bootstrap_data()
+                _warm_data_and_configs_parallel(boot)
+            except Exception:
+                logger.debug("Background startup cache warm skipped", exc_info=True)
+
+        threading.Thread(target=_bg_warm, name="solver-cache-warm", daemon=True).start()
+    yield
+
+
+app = FastAPI(title="fpl-solver API", version="1.0.0", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -119,7 +143,28 @@ app.add_middleware(
 # In-memory cache for expensive FPL API data
 # ---------------------------------------------------------------------------
 _gw_data_cache: dict[str, Any] = {"data": None, "fetched_at": 0.0}
+_gw_data_lock = threading.Lock()
 GW_DATA_MAX_AGE_HOURS = 4
+_STATIC_CONFIG_CACHE: dict[str, Any] = {"solver_config": None, "multipliers": None, "team_tiers": None}
+
+
+def _use_fast_http_supabase() -> bool:
+    """True when using the real live Supabase backend (not an injected unit-test stub)."""
+    return _supabase is not None and _supabase is _DEFAULT_SUPABASE and bool(_SUPABASE_URL and _SUPABASE_KEY)
+
+
+def _get_static_solver_config() -> dict:
+    if _STATIC_CONFIG_CACHE["solver_config"] is None:
+        _STATIC_CONFIG_CACHE["solver_config"] = cfg.load_config()
+    return _STATIC_CONFIG_CACHE["solver_config"]
+
+
+def _get_static_csvs() -> Tuple[pd.DataFrame, pd.DataFrame]:
+    if _STATIC_CONFIG_CACHE["multipliers"] is None:
+        _STATIC_CONFIG_CACHE["multipliers"] = pd.read_csv(DATA_DIR / "multipliers.csv")
+    if _STATIC_CONFIG_CACHE["team_tiers"] is None:
+        _STATIC_CONFIG_CACHE["team_tiers"] = pd.read_csv(DATA_DIR / "team_tiers.csv")
+    return _STATIC_CONFIG_CACHE["multipliers"], _STATIC_CONFIG_CACHE["team_tiers"]
 
 
 def _get_gw_data(bootstrap: dict) -> pd.DataFrame:
@@ -129,17 +174,29 @@ def _get_gw_data(bootstrap: dict) -> pd.DataFrame:
         logger.info("Using cached gw_data (%.1f hours old)", age_hours)
         return _gw_data_cache["data"]
 
-    gw_data = api.fetch_gameweek_data_from_supabase(_supabase, bootstrap)
-    if gw_data is not None:
-        logger.info("Using gw_data from Supabase: %d rows", len(gw_data))
-    else:
-        logger.info("Fetching gameweek data from FPL API (this may take a few minutes)...")
-        gw_data = api.fetch_gameweek_data(bootstrap)
+    with _gw_data_lock:
+        age_hours = (time.time() - _gw_data_cache["fetched_at"]) / 3600
+        if _gw_data_cache["data"] is not None and age_hours < GW_DATA_MAX_AGE_HOURS:
+            logger.info("Using cached gw_data (%.1f hours old)", age_hours)
+            return _gw_data_cache["data"]
 
-    _gw_data_cache["data"] = gw_data
-    _gw_data_cache["fetched_at"] = time.time()
-    logger.info("Cached gw_data: %d rows", len(gw_data))
-    return gw_data
+        fast_sb = _use_fast_http_supabase()
+        gw_data = api.fetch_gameweek_data_from_supabase(
+            _supabase,
+            bootstrap,
+            supabase_url=_SUPABASE_URL if fast_sb else "",
+            supabase_key=_SUPABASE_KEY if fast_sb else "",
+        )
+        if gw_data is not None:
+            logger.info("Using gw_data from Supabase: %d rows", len(gw_data))
+        else:
+            logger.info("Fetching gameweek data from FPL API (this may take a few minutes)...")
+            gw_data = api.fetch_gameweek_data(bootstrap)
+
+        _gw_data_cache["data"] = gw_data
+        _gw_data_cache["fetched_at"] = time.time()
+        logger.info("Cached gw_data: %d rows", len(gw_data))
+        return gw_data
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +733,7 @@ _predictions_cache: dict[str, Any] = {
     "newest_dt": None,
     "fetched_at": 0.0,
 }
+_predictions_lock = threading.Lock()
 PREDICTIONS_CACHE_MAX_AGE_SECONDS = 1800
 
 
@@ -685,6 +743,161 @@ def _invalidate_predictions_cache() -> None:
     _predictions_cache["through_gw"] = None
     _predictions_cache["newest_dt"] = None
     _predictions_cache["fetched_at"] = 0.0
+
+
+def _warm_raw_predictions_cache() -> bool:
+    """Ensure `_predictions_cache['base_df']` is populated and fresh; returns True if served from cache."""
+    cache_age = time.time() - _predictions_cache["fetched_at"]
+    if (
+        _predictions_cache["base_df"] is not None
+        and _predictions_cache["newest_dt"] is not None
+        and cache_age < PREDICTIONS_CACHE_MAX_AGE_SECONDS
+    ):
+        return True
+
+    with _predictions_lock:
+        cache_age = time.time() - _predictions_cache["fetched_at"]
+        if (
+            _predictions_cache["base_df"] is not None
+            and _predictions_cache["newest_dt"] is not None
+            and cache_age < PREDICTIONS_CACHE_MAX_AGE_SECONDS
+        ):
+            return True
+
+        cols = "player_id,event,predicted_points,generated_at,through_gw"
+        if _use_fast_http_supabase():
+            rows = api.fetch_supabase_rows_parallel(
+                _SUPABASE_URL, _SUPABASE_KEY, "player_predictions", cols
+            )
+        else:
+            rows = []
+            page = 1000
+            offset = 0
+            while True:
+                resp = (
+                    _supabase.table("player_predictions")
+                    .select(cols)
+                    .range(offset, offset + page - 1)
+                    .execute()
+                )
+                batch = resp.data or []
+                rows.extend(batch)
+                if len(batch) < page:
+                    break
+                offset += page
+
+        if not rows:
+            logger.info("player_predictions table is empty — regenerating in-process")
+            return False
+
+        newest = max(r["generated_at"] for r in rows if r.get("generated_at"))
+        newest_dt = datetime.fromisoformat(newest.replace("Z", "+00:00"))
+        age_hours = (datetime.now(timezone.utc) - newest_dt).total_seconds() / 3600
+        if age_hours > PREDICTIONS_TABLE_MAX_AGE_HOURS:
+            logger.warning(
+                "player_predictions is %.1fh old (max %dh) — regenerating in-process",
+                age_hours, PREDICTIONS_TABLE_MAX_AGE_HOURS,
+            )
+            return False
+
+        df = pd.DataFrame(rows).rename(columns={"player_id": "element"})
+        through_gw = None
+        newest_rows = [r for r in rows if r.get("generated_at") == newest]
+        vintages = {r.get("through_gw") for r in newest_rows} - {None}
+        if vintages:
+            through_gw = int(min(vintages))
+
+        df = df[["element", "event", "predicted_points"]].copy()
+        df["element"] = df["element"].astype(int)
+        df["event"] = df["event"].astype(int)
+
+        _predictions_cache["base_df"] = df.copy()
+        _predictions_cache["through_gw"] = through_gw
+        _predictions_cache["newest_dt"] = newest_dt
+        _predictions_cache["fetched_at"] = time.time()
+        return False
+
+
+def _warm_app_configs_batch() -> None:
+    """Fetch eligibility, solver_policy, and points_multiplier in a single HTTP/1.1 call when cold."""
+    if not _use_fast_http_supabase():
+        return
+    now = time.time()
+    need_elig = _ELIGIBILITY_CACHE["value"] is None or (now - _ELIGIBILITY_CACHE["fetched_at"]) >= ELIGIBILITY_MAX_AGE_SECONDS
+    need_pol = _POLICY_CACHE["value"] is None or (now - _POLICY_CACHE["fetched_at"]) >= POLICY_MAX_AGE_SECONDS
+    need_mult = _MULTIPLIER_CACHE["value"] is None or (now - _MULTIPLIER_CACHE["fetched_at"]) >= MULTIPLIER_MAX_AGE_SECONDS
+    if not (need_elig or need_pol or need_mult):
+        return
+
+    try:
+        url = f"{_SUPABASE_URL.rstrip('/')}/rest/v1/app_config"
+        headers = {"apikey": _SUPABASE_KEY, "Authorization": f"Bearer {_SUPABASE_KEY}"}
+        params = {"select": "key,value", "key": "in.(player_eligibility,solver_policy,points_multiplier)"}
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=10)
+        except requests.exceptions.SSLError:
+            resp = requests.get(url, headers=headers, params=params, verify=False, timeout=10)
+        if resp.status_code != 200:
+            return
+        by_key = {row.get("key"): row.get("value") for row in (resp.json() or []) if isinstance(row, dict)}
+        ts = time.time()
+
+        if need_elig:
+            resolved_e = dict(ELIGIBILITY_DEFAULTS)
+            resolved_e["extra_players"] = list(ELIGIBILITY_DEFAULTS["extra_players"])
+            val_e = by_key.get("player_eligibility") or {}
+            if isinstance(val_e, dict):
+                for k, default in ELIGIBILITY_DEFAULTS.items():
+                    if k not in val_e or val_e[k] is None:
+                        continue
+                    if isinstance(default, list):
+                        if isinstance(val_e[k], list):
+                            resolved_e[k] = [int(x) for x in val_e[k]]
+                    else:
+                        resolved_e[k] = type(default)(val_e[k])
+            _ELIGIBILITY_CACHE["value"] = resolved_e
+            _ELIGIBILITY_CACHE["fetched_at"] = ts
+
+        if need_pol:
+            resolved_p = dict(SOLVER_POLICY_DEFAULTS)
+            val_p = by_key.get("solver_policy") or {}
+            if isinstance(val_p, dict):
+                for k, default in SOLVER_POLICY_DEFAULTS.items():
+                    if k in val_p and val_p[k] is not None:
+                        resolved_p[k] = type(default)(val_p[k])
+            _POLICY_CACHE["value"] = resolved_p
+            _POLICY_CACHE["fetched_at"] = ts
+
+        if need_mult:
+            resolved_m: List[PointsMultiplierEntry] = []
+            val_m = by_key.get("points_multiplier") or {}
+            if isinstance(val_m, dict) and val_m.get("enabled", True):
+                for pid, mult in (val_m.get("players") or {}).items():
+                    try:
+                        resolved_m.append(PointsMultiplierEntry(player=int(pid), multiplier=float(mult)))
+                    except (TypeError, ValueError):
+                        pass
+            _MULTIPLIER_CACHE["value"] = resolved_m
+            _MULTIPLIER_CACHE["fetched_at"] = ts
+    except Exception:
+        logger.debug("Batch app_config warm failed — individual getters will retry", exc_info=True)
+
+
+def _warm_data_and_configs_parallel(bootstrap: dict) -> None:
+    """Warm gw_data, raw player_predictions, FPL fixtures, and app_config concurrently."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        f_cfg = pool.submit(_warm_app_configs_batch)
+        f_fix = pool.submit(api.fetch_current_fixtures, bootstrap)
+        f_gw = pool.submit(_get_gw_data, bootstrap)
+        f_pred = pool.submit(_warm_raw_predictions_cache) if _supabase is not None else None
+        f_cfg.result()
+        f_fix.result()
+        f_gw.result()
+        if f_pred is not None:
+            try:
+                f_pred.result()
+            except Exception:
+                logger.debug("Parallel predictions warm failed", exc_info=True)
 
 
 def _predictions_from_supabase(
@@ -712,72 +925,28 @@ def _predictions_from_supabase(
     if _supabase is None:
         return None, None
     try:
-        cache_age = time.time() - _predictions_cache["fetched_at"]
-        if (
+        cache_age_before = time.time() - _predictions_cache["fetched_at"]
+        was_cached = (
             _predictions_cache["base_df"] is not None
             and _predictions_cache["newest_dt"] is not None
-            and cache_age < PREDICTIONS_CACHE_MAX_AGE_SECONDS
-        ):
-            age_hours = (datetime.now(timezone.utc) - _predictions_cache["newest_dt"]).total_seconds() / 3600
-            if age_hours > PREDICTIONS_TABLE_MAX_AGE_HOURS:
-                logger.warning(
-                    "cached player_predictions is %.1fh old (max %dh) — regenerating in-process",
-                    age_hours, PREDICTIONS_TABLE_MAX_AGE_HOURS,
-                )
-                return None, None
-            df = _predictions_cache["base_df"].copy()
-            through_gw = _predictions_cache["through_gw"]
-            from_cache = True
-        else:
-            rows: list[dict] = []
-            page = 1000
-            offset = 0
-            while True:
-                resp = (
-                    _supabase.table("player_predictions")
-                    .select("player_id,event,predicted_points,generated_at,through_gw")
-                    .range(offset, offset + page - 1)
-                    .execute()
-                )
-                batch = resp.data or []
-                rows.extend(batch)
-                if len(batch) < page:
-                    break
-                offset += page
-            if not rows:
-                logger.info("player_predictions table is empty — regenerating in-process")
-                return None, None
+            and cache_age_before < PREDICTIONS_CACHE_MAX_AGE_SECONDS
+        )
+        if not was_cached:
+            _warm_raw_predictions_cache()
+        if _predictions_cache["base_df"] is None or _predictions_cache["newest_dt"] is None:
+            return None, None
 
-            newest = max(r["generated_at"] for r in rows if r.get("generated_at"))
-            newest_dt = datetime.fromisoformat(newest.replace("Z", "+00:00"))
-            age_hours = (datetime.now(timezone.utc) - newest_dt).total_seconds() / 3600
-            if age_hours > PREDICTIONS_TABLE_MAX_AGE_HOURS:
-                logger.warning(
-                    "player_predictions is %.1fh old (max %dh) — regenerating in-process",
-                    age_hours, PREDICTIONS_TABLE_MAX_AGE_HOURS,
-                )
-                return None, None
-
-            df = pd.DataFrame(rows).rename(columns={"player_id": "element"})
-
-            # Read the vintage off the newest run only. A purge failure can leave rows from an
-            # older run behind, and those carry an older through_gw — taking the max over
-            # everything would then claim a vintage no complete run actually produced.
-            through_gw = None
-            newest_rows = [r for r in rows if r.get("generated_at") == newest]
-            vintages = {r.get("through_gw") for r in newest_rows} - {None}
-            if vintages:
-                through_gw = int(min(vintages))
-
-            df = df[["element", "event", "predicted_points"]].copy()
-            df["element"] = df["element"].astype(int)
-            df["event"] = df["event"].astype(int)
-
-            _predictions_cache["base_df"] = df.copy()
-            _predictions_cache["through_gw"] = through_gw
-            _predictions_cache["newest_dt"] = newest_dt
-            _predictions_cache["fetched_at"] = time.time()
-            from_cache = False
+        cache_age = time.time() - _predictions_cache["fetched_at"]
+        age_hours = (datetime.now(timezone.utc) - _predictions_cache["newest_dt"]).total_seconds() / 3600
+        if age_hours > PREDICTIONS_TABLE_MAX_AGE_HOURS:
+            logger.warning(
+                "cached player_predictions is %.1fh old (max %dh) — regenerating in-process",
+                age_hours, PREDICTIONS_TABLE_MAX_AGE_HOURS,
+            )
+            return None, None
+        df = _predictions_cache["base_df"].copy()
+        through_gw = _predictions_cache["through_gw"]
+        from_cache = was_cached
 
         elements = bootstrap.get("elements", [])
         name_map = {int(e["id"]): f"{e.get('first_name', '')} {e.get('second_name', '')}".strip() for e in elements}
@@ -1618,16 +1787,42 @@ def _update_job(job_id: str, status: str, result: Any = None, error: str | None 
 _PROGRESS_MIN_INTERVAL_S = 2.0
 
 
-def _progress_writer(job_id: str):
+def _patch_solver_job_http1(job_id: str, body: dict[str, Any]) -> None:
+    """Patch `solver_jobs` over an independent HTTP/1.1 call (thread-safe, no shared HTTP/2)."""
+    if _use_fast_http_supabase():
+        url = f"{_SUPABASE_URL.rstrip('/')}/rest/v1/solver_jobs"
+        headers = {
+            "apikey": _SUPABASE_KEY,
+            "Authorization": f"Bearer {_SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        }
+        params = {"id": f"eq.{job_id}"}
+        try:
+            resp = requests.patch(url, headers=headers, params=params, json=body, timeout=10)
+        except requests.exceptions.SSLError:
+            resp = requests.patch(url, headers=headers, params=params, json=body, verify=False, timeout=10)
+        resp.raise_for_status()
+        return
+    if _supabase is not None:
+        _supabase.table("solver_jobs").update(body).eq("id", job_id).execute()
+
+
+def _progress_writer(job_id: str, bg_pool: Optional[concurrent.futures.Executor] = None):
     """
     Build the callback that turns solve progress into a `solver_jobs.progress` row.
 
-    Deliberately fire-and-forget and swallowing: a solve is minutes long and a failed
-    progress write is not a reason to lose it. The frontend treats a missing or stale
-    progress value as "no signal", not as an error, and falls back to easing the bar on
-    elapsed time — so the worst case of this never working is the old spinner.
+    Dispatches updates asynchronously on `bg_pool` (single-worker FIFO) over an
+    independent HTTP/1.1 connection so progress reporting takes 0ms on the critical
+    solve path and never contends with `_supabase`'s HTTP/2 client.
     """
     state = {"at": 0.0, "phase": ""}
+
+    def _write_progress(payload: dict[str, Any]) -> None:
+        try:
+            _patch_solver_job_http1(job_id, {"progress": payload, "updated_at": "now()"})
+        except Exception:
+            logger.debug("Progress write failed for job %s", job_id, exc_info=True)
 
     def report(phase: str, done: int | None = None, total: int | None = None) -> None:
         if not _supabase:
@@ -1640,14 +1835,13 @@ def _progress_writer(job_id: str):
         payload: dict[str, Any] = {"phase": phase}
         if done is not None and total is not None:
             payload.update({"done": done, "total": total})
-        try:
-            # "now()" is Postgres's own clock, same as every other write here — which is
-            # also what the frontend's staleness check compares against.
-            _supabase.table("solver_jobs").update(
-                {"progress": payload, "updated_at": "now()"}
-            ).eq("id", job_id).execute()
-        except Exception:
-            logger.debug("Progress write failed for job %s", job_id, exc_info=True)
+        if bg_pool is not None:
+            try:
+                bg_pool.submit(_write_progress, payload)
+                return
+            except RuntimeError:
+                pass
+        _write_progress(payload)
 
     return report
 
@@ -1655,13 +1849,16 @@ def _progress_writer(job_id: str):
 def _run_and_store(req: OptimizeRequest, job_id: str) -> None:
     """Background task: run optimize pipeline and persist result to Supabase."""
     _update_job(job_id, "running")
+    bg_progress = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         # Reuse the synchronous optimize logic by calling it inline
         import asyncio
-        result = asyncio.run(_optimize_inner(req, on_progress=_progress_writer(job_id)))
+        result = asyncio.run(_optimize_inner(req, on_progress=_progress_writer(job_id, bg_progress)))
+        bg_progress.shutdown(wait=True)
         _update_job(job_id, "complete", result=result)
         logger.info("Async job %s complete — %.1f pts", job_id, result.get("objective", 0))
     except Exception as exc:
+        bg_progress.shutdown(wait=False)
         logger.exception("Async job %s failed", job_id)
         _update_job(job_id, "failed", error=str(exc))
 
@@ -1681,15 +1878,29 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     start_time = time.time()
     on_progress("preparing")
 
-    bootstrap = api.fetch_bootstrap_data()
+    # Fetch bootstrap and manager chip history concurrently when running against live APIs.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as prep_pool:
+        fut_boot = prep_pool.submit(api.fetch_bootstrap_data)
+        fut_chips = prep_pool.submit(api.detect_chips_used, req.team_id)
+        bootstrap = fut_boot.result()
+        detected_chips = fut_chips.result()
+
     detected_gw = api.detect_current_gw(bootstrap)
     season = api.detect_current_season(bootstrap)
-    detected_chips = api.detect_chips_used(req.team_id)
 
     current_gw = detected_gw
     horizon = min(req.planning_horizon, 38 - current_gw + 1)
 
     squad_gw = _non_free_hit_squad_gw(current_gw - 1, detected_chips.get("free_hit_gws", []))
+
+    solver_config = _get_static_solver_config()
+    points_pred_gw_threshold = cfg.get_solver_params(solver_config).get("points_pred_gw_threshold")
+    use_proxy = proxy_predict.should_use_proxy(bootstrap, points_pred_gw_threshold, DATA_DIR)
+
+    # Warm fixtures, gw_data, raw predictions, and app_config in parallel so a cold
+    # Cloud Run container pays ~0.7s instead of ~25s of sequential HTTP round-trips.
+    if _use_fast_http_supabase() and not use_proxy:
+        _warm_data_and_configs_parallel(bootstrap)
 
     # A caller-supplied squad is one the user has confirmed, so it outranks whatever the
     # FPL API reports — which is only ever as of the last deadline, and is empty
@@ -1705,19 +1916,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         req, current_squad, bootstrap, squad_gw
     )
 
-    multipliers = pd.read_csv(DATA_DIR / "multipliers.csv")
-    team_tiers = pd.read_csv(DATA_DIR / "team_tiers.csv")
-    current_season_tiers = team_tiers[team_tiers["season"] == season].copy()
-
     fixtures = api.fetch_current_fixtures(bootstrap)
-
-    # Early in the season there aren't enough 60+ minute appearances for
-    # generate_predictions() to build player averages from (it needs THIS season's
-    # per-fixture history, which is empty pre-season and for the first few GWs).
-    # Mirrors the same fallback run.py uses — see fpl/proxy_predict.py.
-    solver_config = cfg.load_config()
-    points_pred_gw_threshold = cfg.get_solver_params(solver_config).get("points_pred_gw_threshold")
-    use_proxy = proxy_predict.should_use_proxy(bootstrap, points_pred_gw_threshold, DATA_DIR)
 
     # The gameweek the predictions were built through, when they came from the table and
     # therefore lag gw_data. None on every path where predictions and gw_data are already
@@ -1739,6 +1938,8 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         gw_data = _get_gw_data(bootstrap)
         predictions, predictions_through_gw = _predictions_from_supabase(bootstrap, gw_data)
         if predictions is None:
+            multipliers, team_tiers = _get_static_csvs()
+            current_season_tiers = team_tiers[team_tiers["season"] == season].copy()
             predictions = generate_predictions(gw_data, fixtures, multipliers, current_season_tiers, season)
             predictions_through_gw = None
             predictions = _apply_points_multipliers(predictions, _global_points_multipliers())

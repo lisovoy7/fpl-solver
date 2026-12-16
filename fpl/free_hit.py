@@ -5,6 +5,7 @@ Merges chip scenario generation (FH, BB, TC) with the Free Hit squad MILP optimi
 All data passed as parameters; no hardcoded file paths.
 """
 
+import concurrent.futures
 import logging
 from typing import Dict, List, Optional, Tuple
 
@@ -565,7 +566,8 @@ def _solve_free_hit_milp(
     unique_teams = set(teams.values())
     for team in unique_teams:
         team_players = [p for p in players if teams[p] == team]
-        prob += pulp.lpSum([x[p] for p in team_players]) <= MAX_PLAYERS_PER_CLUB
+        if team_players:
+            prob += pulp.lpSum([x[p] for p in team_players]) <= MAX_PLAYERS_PER_CLUB
 
     # Lineup size and formation
     prob += pulp.lpSum([y[p] for p in players]) == TOTAL_LINEUP_SIZE
@@ -627,7 +629,12 @@ def _solve_free_hit_milp(
         if p in players:
             prob += x[p] == 1
 
-    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    try:
+        from fpl.highs_fast import solve_pulp_milp_highs
+
+        solve_pulp_milp_highs(prob, threads=1)
+    except ImportError:
+        prob.solve(pulp.PULP_CBC_CMD(msg=0))
 
     if prob.status == pulp.LpStatusOptimal:
         squad = [p for p in players if x[p].varValue > 0.5]
@@ -722,10 +729,8 @@ def calculate_free_hit_benefits_for_horizon(
 
     blocked = set(blocked_gws or [])
     fh_benefits: Dict[int, Dict] = {}
-    for i in range(planning_horizon):
-        gw = start_gw + i
-        if gw in blocked:
-            continue
+
+    def _solve_gw(gw: int) -> Tuple[int, Dict]:
         try:
             fh_result = calculate_optimal_free_hit_squad(
                 gw=gw,
@@ -742,7 +747,6 @@ def calculate_free_hit_benefits_for_horizon(
                 non_playing_players=non_playing_players,
                 forced_formation=forced_formation if gw == start_gw else None,
             )
-            fh_benefits[gw] = fh_result
             if fh_result["total_points"] > 0:
                 logger.debug(
                     "  GW %d: %.1f points (%.1fM squad)",
@@ -752,9 +756,10 @@ def calculate_free_hit_benefits_for_horizon(
                 )
             else:
                 logger.warning("  GW %d: Failed to calculate Free Hit benefit", gw)
+            return gw, fh_result
         except Exception as e:
             logger.exception("Error calculating Free Hit for GW %d: %s", gw, e)
-            fh_benefits[gw] = {
+            return gw, {
                 "status": "Error",
                 "squad": [],
                 "lineup": [],
@@ -764,6 +769,16 @@ def calculate_free_hit_benefits_for_horizon(
                 "unused_budget": budget,
                 "squad_details": {},
             }
+
+    gws = [start_gw + i for i in range(planning_horizon) if (start_gw + i) not in blocked]
+    if len(gws) <= 1:
+        for gw in gws:
+            _, res = _solve_gw(gw)
+            fh_benefits[gw] = res
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(gws))) as pool:
+            for gw, res in pool.map(_solve_gw, gws):
+                fh_benefits[gw] = res
 
     logger.debug("Pre-calculated Free Hit benefits for %d gameweeks", len(fh_benefits))
     return fh_benefits
