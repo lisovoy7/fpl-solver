@@ -81,7 +81,9 @@ NO_BUY_PLAYERS: set[int] = set()
 # 6 = William Saliba (Arsenal): 0.5 in GW11, 0.6x of Gabriel (4) in GW12-38.
 # 31 = Ezri Konsa (Arsenal): 1.1x of Saliba (6) in GW14-38 (rotation risk with Saliba).
 # 40 = Morgan Rogers (Chelsea): 4.60 in GW13.
+# 79 = Evanilson (Bournemouth): 1.2x current xP vs COV (H) in GW16 (4.05 -> 4.86) and CRY (A) in GW18 (3.93 -> 4.72).
 # 154 = Cole Palmer (Chelsea): 4.70 in GW13.
+# 379 = Alexander Isak (Liverpool): 1.2x current xP vs COV (H) in GW19 (4.30 -> 5.16).
 GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
     6: {
         11: 0.50, 12: 3.09, 13: 3.47, 14: 3.47, 15: 3.44, 16: 3.44,
@@ -98,7 +100,9 @@ GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
         35: 3.82, 36: 3.92, 37: 3.82, 38: 3.86,
     },
     40: {13: 4.60},
+    79: {16: 4.86, 18: 4.72},
     154: {13: 4.70},
+    379: {19: 5.16},
 }
 
 app = FastAPI(title="fpl-solver API", version="1.0.0")
