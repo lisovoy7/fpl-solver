@@ -1,0 +1,45 @@
+api_server.py
+  s_fc728d926f9ebd::t_5f85ac514623d1 1939
+  s_fc728d926f9ebd::t_f722de209b9d68 2137,2143
+  s_fc728d926f9ebd::t_56b520d827d3af 2004-2005
+  s_fc728d926f9ebd::t_bae51680a08dcb 583-589
+  s_fc728d926f9ebd::t_424198675e4880 629-643
+  s_fc728d926f9ebd::t_14476786b02b21 1911-1913
+fpl/scenario_runner.py
+  s_fc728d926f9ebd::t_0bc2c310b9de27 113-114
+fpl/free_hit.py
+  s_fc728d926f9ebd::t_d039654af05bc1 709,712,723,727-728
+  s_fc728d926f9ebd::t_9f31fb2a7a798d 57-59,77-79,98-100,104-106,112-114,126,132-138,141,147-153
+  s_fc728d926f9ebd::t_1c6bbf136816dc 197,209-213,221,233-237
+tests/test_no_chip_gws.py
+  s_fc728d926f9ebd::t_6bfb4d335b65b6 305,312
+  s_fc728d926f9ebd::t_0169f67dbbb86b 343,346
+  s_fc728d926f9ebd::t_2bf3e3ef6b64d2 34,39
+  s_fc728d926f9ebd::t_7834d2d9c0818c 78,81,83,85
+  s_fc728d926f9ebd::t_876b988999d579 306-311,313,320,331-332,337-342,344,354
+  s_fc728d926f9ebd::t_f360f676f8f1cc 1-33,35-38,40-47,54-56,59-77,79-80,82,84,86-301,393-401,404-406
+  s_fc728d926f9ebd::t_80e0a11111a2b6 302-304,314-319,321-330,333-336,345,347-353,355-392,402-403
+  s_fc728d926f9ebd::t_cf96941bb635fa 48-53,57-58
+fpl/solver.py
+  s_fc728d926f9ebd::t_278892f9a5eb6e 207-208
+  s_fc728d926f9ebd::t_75df9fd378f52a 1867-1872,1877
+  s_fc728d926f9ebd::t_79a97c228d8f88 1935-1942,1953
+  s_fc728d926f9ebd::t_ac1cea51cd4dee 115-116
+  s_fc728d926f9ebd::t_6557a8daeef9b5 159-162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "a5d3855297c12849303f500a924dcdbee106162a",
+  "prompts": {},
+  "sessions": {
+    "s_fc728d926f9ebd": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "cbb84570-51a7-4c48-9a62-354720e495a9",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
