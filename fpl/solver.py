@@ -114,6 +114,7 @@ class FPLSolver:
         forced_formation: Optional[Dict[str, int]] = None,
         no_wildcard_gws: Optional[List[int]] = None,
         no_bench_boost_gws: Optional[List[int]] = None,
+        solver_threads: Optional[int] = None,
     ):
         """
         Initialize the FPL solver.
@@ -213,6 +214,7 @@ class FPLSolver:
             for gw, c in (rolled_transfers or []):
                 self.rolled_transfers[int(gw)] = max(self.rolled_transfers.get(int(gw), 0), int(c))
         self.wildcard_rate = wildcard_rate
+        self.solver_threads = solver_threads
         # Exact starter count(s) for the opening gameweek (t == 1) only, keyed by
         # position ("DEF" / "MID" / "FWD"). Unspecified positions keep standard FPL limits.
         self.forced_formation: Dict[str, int] = {
@@ -2184,6 +2186,29 @@ class FPLSolver:
         if self.prob is None:
             raise ValueError("Model must be built before solving")
 
+        if self.solver_name.upper() == 'HIGHS':
+            from fpl.highs_fast import solve_fpl_highs_exact
+
+            ok = solve_fpl_highs_exact(
+                self,
+                time_limit=time_limit,
+                threads=threads or self.solver_threads,
+                mip_gap=mip_gap,
+            )
+            status = pulp.LpStatus[self.prob.status]
+            logger.debug("Solver status: %s (proven optimal: %s)", status, self.proven_optimal)
+            if ok and self.prob.status == pulp.LpStatusOptimal:
+                if not self.proven_optimal:
+                    logger.debug(
+                        "Time limit reached — returning best incumbent (%.2f), search was not complete",
+                        pulp.value(self.prob.objective),
+                    )
+                else:
+                    logger.debug("Optimal objective value: %.2f", pulp.value(self.prob.objective))
+                return True
+            logger.warning("No optimal solution found")
+            return False
+
         options = [f"ratio {mip_gap}"] if mip_gap is not None else []
         kwargs = {'msg': 0, 'timeLimit': time_limit}
         if threads is not None:
@@ -2191,16 +2216,6 @@ class FPLSolver:
 
         if self.solver_name.upper() == 'GUROBI':
             solver = pulp.GUROBI_CMD(msg=0, timeLimit=time_limit)
-        elif self.solver_name.upper() == 'HIGHS':
-            # HiGHS closes the gap on this model where CBC never does: measured
-            # 2026-10-22 on 11 real prod scenarios at horizon 12, HiGHS reached a
-            # 0.5% gap in 4-11s where CBC ran its full 60s, at the same objective
-            # (within ±1.4 pts of ~700, ahead as often as behind). threads defaults
-            # to 1 for the same reason as CBC's: scenarios run in parallel processes.
-            highs_kwargs = {'msg': 0, 'timeLimit': time_limit, 'threads': threads or 1}
-            if mip_gap is not None:
-                highs_kwargs['gapRel'] = mip_gap
-            solver = pulp.HiGHS(**highs_kwargs)
         else:
             solver = pulp.PULP_CBC_CMD(options=options, **kwargs)
 
@@ -2325,6 +2340,47 @@ class FPLSolver:
             captain = [p for p in players if _on(self.variables['c'][(p, t)])]
             if captain:
                 solution['captains'][t] = captain[0]
+
+        # On a Bench Boost gameweek, starters and bench score identically (1.0x), so
+        # the MILP is indifferent between starting a 5.0-xP player vs a 4.2-xP backup
+        # of the same position. Break that tie canonically so the displayed starting XI
+        # always fields the higher-projected players (respecting any forced starts/bench).
+        if self.players is not None and 'position' in self.players.columns:
+            pos_map_bb = dict(zip(self.players['element'], self.players['position']))
+            for t in gameweeks:
+                actual_gw = self.start_gw + t - 1
+                is_bb_t = (
+                    (self.bench_boost_gw > 0 and actual_gw == self.bench_boost_gw)
+                    or ('bench_boost' in self.variables and _on(self.variables['bench_boost'][t]))
+                )
+                if not is_bb_t or actual_gw in self.free_hit_gws:
+                    continue
+                forced_st = self._forced_starter_ids_for_gw(actual_gw)
+                forced_bn = self._forced_bench_ids_for_gw(actual_gw)
+                cap_id = solution['captains'].get(t)
+                starters = list(solution['lineups'][t]['starters'])
+                bench = list(solution['lineups'][t]['bench'])
+                changed = True
+                while changed:
+                    changed = False
+                    for p_b in list(bench):
+                        if p_b in forced_bn:
+                            continue
+                        pos = pos_map_bb.get(p_b)
+                        xp_b = self._effective_xp(p_b, actual_gw)
+                        swappable = [
+                            p_s for p_s in starters
+                            if pos_map_bb.get(p_s) == pos and p_s not in forced_st and p_s != cap_id
+                        ]
+                        if not swappable:
+                            continue
+                        worst_s = min(swappable, key=lambda p_s: self._effective_xp(p_s, actual_gw))
+                        if xp_b > self._effective_xp(worst_s, actual_gw) + 1e-6:
+                            starters = [p_b if p == worst_s else p for p in starters]
+                            bench = [worst_s if p == p_b else p for p in bench]
+                            changed = True
+                            break
+                solution['lineups'][t] = {'starters': [p for p in players if p in set(starters)], 'bench': [p for p in players if p in set(bench)]}
 
         # Cash left after that gameweek's moves, in units. Read straight off the model so
         # the number reported can never disagree with the constraint that produced it.

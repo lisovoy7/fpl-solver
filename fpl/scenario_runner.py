@@ -28,7 +28,7 @@ took 41s and produced solutions that were better on 2 scenarios and worse on non
 import logging
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from typing import Callable, Dict, List, Optional
 
@@ -112,6 +112,7 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
         forced_formation=ctx.get("forced_formation"),
         no_wildcard_gws=ctx.get("no_wildcard_gws"),
         no_bench_boost_gws=ctx.get("no_bench_boost_gws"),
+        solver_threads=ctx.get("solver_threads"),
     )
     solver.load_predictions(ctx["predictions"])
     if len(solver.predictions) == 0:
@@ -263,10 +264,53 @@ def solve_scenarios(
 
     if workers is None:
         workers = default_worker_count()
-    # No point paying spawn cost to parallelise fewer solves than we have workers.
-    workers = max(1, min(workers, len(scenarios)))
+    total_cores = max(1, workers)
+    # No point paying pool cost to parallelise fewer solves than we have workers.
+    workers = max(1, min(total_cores, len(scenarios)))
 
     total = len(scenarios)
+    is_highs = str(ctx.get("solver_name", "CBC")).upper() == "HIGHS"
+
+    # HiGHS releases Python's GIL inside C++ Highs.run(), so scenarios and inner
+    # Wildcard LP/MIP branches can share an in-process thread pool without paying
+    # ~2-4s of `spawn` interpreter startup + DataFrame pickling + duplicate RAM.
+    if is_highs:
+        inner_threads = max(2, total_cores // workers)
+        local_ctx = {**ctx, "solver_threads": inner_threads}
+        if workers > 1:
+            logger.info(
+                "Solving %d scenarios across %d HiGHS threads (%d inner threads each, time limit: %ss)",
+                total, workers, inner_threads, ctx["time_limit"],
+            )
+            results: List[Optional[Dict]] = [None] * total
+
+            def _run_threaded(scen: Dict) -> Dict:
+                try:
+                    return _solve_scenario(scen, local_ctx)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Scenario %s failed", scen.get("name"))
+                    return {"scenario": scen, "status": "error", "error": str(exc)}
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                index_of = {pool.submit(_run_threaded, s): i for i, s in enumerate(scenarios)}
+                for done, future in enumerate(as_completed(index_of), 1):
+                    results[index_of[future]] = future.result()
+                    _report(on_progress, done, total)
+            for idx, res in enumerate(results, 1):
+                _log_progress(res, idx, total, progress)  # type: ignore[arg-type]
+            return results  # type: ignore[return-value]
+
+        logger.info("Solving 1 scenario in-process with %d HiGHS threads (time limit: %ss)",
+                    inner_threads, ctx["time_limit"])
+        try:
+            one = _solve_scenario(scenarios[0], local_ctx)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Scenario %s failed", scenarios[0].get("name"))
+            one = {"scenario": scenarios[0], "status": "error", "error": str(exc)}
+        _log_progress(one, 1, 1, progress)
+        _report(on_progress, 1, 1)
+        return [one]
+
     if workers > 1:
         try:
             results = _solve_pooled(scenarios, ctx, workers, on_progress)
