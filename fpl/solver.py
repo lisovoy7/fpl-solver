@@ -112,6 +112,8 @@ class FPLSolver:
         rolled_transfers: Optional[List[tuple]] = None,
         wildcard_rate: float = 0.0,
         forced_formation: Optional[Dict[str, int]] = None,
+        no_wildcard_gws: Optional[List[int]] = None,
+        no_bench_boost_gws: Optional[List[int]] = None,
     ):
         """
         Initialize the FPL solver.
@@ -154,6 +156,10 @@ class FPLSolver:
                 A wildcard played in such a gameweek is still allowed (its moves
                 are not transfers in the FPL sense), and a Free Hit week is already
                 frozen. See _add_no_transfer_constraints.
+            no_wildcard_gws: Actual gameweeks in which Wildcard must NOT be played,
+                while still allowing it in other gameweeks of the horizon.
+            no_bench_boost_gws: Actual gameweeks in which Bench Boost must NOT be
+                played, while still allowing it in other gameweeks of the horizon.
         """
         self.T = planning_horizon
         self.budget = budget
@@ -198,6 +204,8 @@ class FPLSolver:
         self.player_clubs = player_clubs or {}
         self.club_gameweeks = club_gameweeks
         self.no_transfer_gws = list(no_transfer_gws or [])
+        self.no_wildcard_gws = list(no_wildcard_gws or [])
+        self.no_bench_boost_gws = list(no_bench_boost_gws or [])
         if isinstance(rolled_transfers, dict):
             self.rolled_transfers = {int(gw): int(c) for gw, c in rolled_transfers.items()}
         else:
@@ -1856,11 +1864,17 @@ class FPLSolver:
             else:
                 bb_used_second = 0
 
+        wc_blocked_user_internal = {
+            gw - self.start_gw + 1
+            for gw in self.no_wildcard_gws
+            if 1 <= gw - self.start_gw + 1 <= self.T
+        }
+
         blocked_internal = {
             gw - self.start_gw + 1
             for gw in ([self.bench_boost_gw, self.triple_captain_gw] + list(self.free_hit_gws))
             if gw and gw > 0
-        }
+        } | wc_blocked_user_internal
 
         if first_half_gws:
             remaining_wc_first = max(0, 1 - wc_used_first)
@@ -1918,6 +1932,14 @@ class FPLSolver:
                         )
                 logger.debug("  Wildcard forced on GW %d", self.force_wildcard_gw)
 
+        for t in sorted(wc_blocked_user_internal):
+            actual_gw = self.start_gw + t - 1
+            self.prob += (
+                self.variables['wildcard'][t] == 0,
+                f"No_Wildcard_Blocked_GW{actual_gw}",
+            )
+            logger.debug("  Wildcard blocked in GW %d (user constraint)", actual_gw)
+
         # Bench Boost decision variables and half-season / single-chip-per-GW constraints
         players = self.players['element'].tolist()
         expected_points = getattr(self, 'expected_points', {})
@@ -1928,7 +1950,7 @@ class FPLSolver:
 
         bb_blocked_internal = {
             gw - self.start_gw + 1
-            for gw in ([self.triple_captain_gw] + list(self.free_hit_gws))
+            for gw in ([self.triple_captain_gw] + list(self.free_hit_gws) + list(self.no_bench_boost_gws))
             if gw and gw > 0
         }
 

@@ -54,6 +54,9 @@ def generate_chip_scenarios(
     force_bench_boost_gw: Optional[int] = None,
     force_triple_captain_gw: Optional[int] = None,
     force_wildcard_gw: Optional[int] = None,
+    no_free_hit_gws: Optional[List[int]] = None,
+    no_bench_boost_gws: Optional[List[int]] = None,
+    no_triple_captain_gws: Optional[List[int]] = None,
 ) -> List[Dict]:
     """
     Generate all valid chip combinations (FH x BB x TC), respecting the
@@ -71,6 +74,9 @@ def generate_chip_scenarios(
         force_bench_boost_gw: Pin Bench Boost to this GW (None = enumerate).
         force_triple_captain_gw: Pin Triple Captain to this GW (None = enumerate).
         force_wildcard_gw: Pin Wildcard to this GW (None = let solver decide).
+        no_free_hit_gws: GWs where Free Hit must NOT be played.
+        no_bench_boost_gws: GWs where Bench Boost must NOT be played.
+        no_triple_captain_gws: GWs where Triple Captain must NOT be played.
 
     Returns:
         List of scenario dicts with: name, free_hit_gws, bench_boost_gw,
@@ -89,20 +95,23 @@ def generate_chip_scenarios(
     # --- FH scenarios (evaluated independently per half-season) ---
     remaining_fh_first = max(0, 1 - free_hits_used_first_half)
     remaining_fh_second = max(0, 1 - free_hits_used_second_half)
+    blocked_fh = set(no_free_hit_gws or [])
+    fh_first_gws = [gw for gw in first_half_gws if gw not in blocked_fh]
+    fh_second_gws = [gw for gw in second_half_gws if gw not in blocked_fh]
 
     if force_free_hit_gw is not None and force_free_hit_gw in first_half_gws:
         fh_first_opts: List[List[int]] = [[force_free_hit_gw]]
-    elif remaining_fh_first > 0 and first_half_gws:
-        must_use_first = CHIP_WINDOWS["first_half"][1] in first_half_gws and len(first_half_gws) >= 2
-        fh_first_opts = ([] if must_use_first else [[]]) + [[gw] for gw in first_half_gws]
+    elif remaining_fh_first > 0 and fh_first_gws:
+        must_use_first = CHIP_WINDOWS["first_half"][1] in first_half_gws and len(fh_first_gws) >= 2
+        fh_first_opts = ([] if must_use_first else [[]]) + [[gw] for gw in fh_first_gws]
     else:
         fh_first_opts = [[]]
 
     if force_free_hit_gw is not None and force_free_hit_gw in second_half_gws:
         fh_second_opts: List[List[int]] = [[force_free_hit_gw]]
-    elif remaining_fh_second > 0 and second_half_gws:
-        must_use_second = CHIP_WINDOWS["second_half"][1] in second_half_gws and len(second_half_gws) >= 2
-        fh_second_opts = ([] if must_use_second else [[]]) + [[gw] for gw in second_half_gws]
+    elif remaining_fh_second > 0 and fh_second_gws:
+        must_use_second = CHIP_WINDOWS["second_half"][1] in second_half_gws and len(fh_second_gws) >= 2
+        fh_second_opts = ([] if must_use_second else [[]]) + [[gw] for gw in fh_second_gws]
     else:
         fh_second_opts = [[]]
 
@@ -114,26 +123,34 @@ def generate_chip_scenarios(
             fh_scenarios.append({"name": name, "free_hit_gws": gws})
 
     # --- BB options ---
+    blocked_bb = set(no_bench_boost_gws or [])
     if force_bench_boost_gw is not None:
         bb_options: List[int] = [force_bench_boost_gw]
         logger.debug("Bench Boost forced on GW %d — skipping BB enumeration", force_bench_boost_gw)
     else:
         bb_options = [-1]
-        bb_options.extend(_half_season_chip_options(
-            bench_boost_used_first_half, bench_boost_used_second_half,
-            first_half_gws, second_half_gws,
-        ))
+        bb_options.extend(
+            gw for gw in _half_season_chip_options(
+                bench_boost_used_first_half, bench_boost_used_second_half,
+                first_half_gws, second_half_gws,
+            )
+            if gw not in blocked_bb
+        )
 
     # --- TC options ---
+    blocked_tc = set(no_triple_captain_gws or [])
     if force_triple_captain_gw is not None:
         tc_options: List[int] = [force_triple_captain_gw]
         logger.debug("Triple Captain forced on GW %d — skipping TC enumeration", force_triple_captain_gw)
     else:
         tc_options = [-1]
-        tc_options.extend(_half_season_chip_options(
-            triple_captain_used_first_half, triple_captain_used_second_half,
-            first_half_gws, second_half_gws,
-        ))
+        tc_options.extend(
+            gw for gw in _half_season_chip_options(
+                triple_captain_used_first_half, triple_captain_used_second_half,
+                first_half_gws, second_half_gws,
+            )
+            if gw not in blocked_tc
+        )
 
     # --- Cartesian product with 1-chip-per-GW conflict filter ---
     scenarios: List[Dict] = []
@@ -177,6 +194,7 @@ def triple_captain_candidate_gws(
     planning_horizon: int,
     used_first_half: int = 0,
     used_second_half: int = 0,
+    blocked_gws: Optional[List[int]] = None,
 ) -> List[int]:
     """GWs where Triple Captain could still legally be placed, respecting the 1-per-half rule."""
     all_gws = list(range(start_gw, start_gw + planning_horizon))
@@ -188,7 +206,11 @@ def triple_captain_candidate_gws(
         gw for gw in all_gws
         if CHIP_WINDOWS["second_half"][0] <= gw <= CHIP_WINDOWS["second_half"][1]
     ]
-    return _half_season_chip_options(used_first_half, used_second_half, first_half_gws, second_half_gws)
+    blocked = set(blocked_gws or [])
+    return [
+        gw for gw in _half_season_chip_options(used_first_half, used_second_half, first_half_gws, second_half_gws)
+        if gw not in blocked
+    ]
 
 
 def bench_boost_candidate_gws(
@@ -196,6 +218,7 @@ def bench_boost_candidate_gws(
     planning_horizon: int,
     used_first_half: int = 0,
     used_second_half: int = 0,
+    blocked_gws: Optional[List[int]] = None,
 ) -> List[int]:
     """GWs where Bench Boost could still legally be placed, respecting the 1-per-half rule."""
     all_gws = list(range(start_gw, start_gw + planning_horizon))
@@ -207,7 +230,11 @@ def bench_boost_candidate_gws(
         gw for gw in all_gws
         if CHIP_WINDOWS["second_half"][0] <= gw <= CHIP_WINDOWS["second_half"][1]
     ]
-    return _half_season_chip_options(used_first_half, used_second_half, first_half_gws, second_half_gws)
+    blocked = set(blocked_gws or [])
+    return [
+        gw for gw in _half_season_chip_options(used_first_half, used_second_half, first_half_gws, second_half_gws)
+        if gw not in blocked
+    ]
 
 
 def find_best_triple_captain_gw(
@@ -679,9 +706,10 @@ def calculate_free_hit_benefits_for_horizon(
     points_multiplier_override: Optional[List[Tuple[int, float]]] = None,
     non_playing_players: Optional[List[Tuple[int, List[int]]]] = None,
     forced_formation: Optional[Dict[str, int]] = None,
+    blocked_gws: Optional[List[int]] = None,
 ) -> Dict[int, Dict]:
     """
-    Pre-calculate Free Hit benefits for all GWs in the planning horizon.
+    Pre-calculate Free Hit benefits for all unblocked GWs in the planning horizon.
 
     Returns:
         Dict mapping gameweek -> FH result dict.
@@ -692,9 +720,12 @@ def calculate_free_hit_benefits_for_horizon(
         start_gw + planning_horizon - 1,
     )
 
+    blocked = set(blocked_gws or [])
     fh_benefits: Dict[int, Dict] = {}
     for i in range(planning_horizon):
         gw = start_gw + i
+        if gw in blocked:
+            continue
         try:
             fh_result = calculate_optimal_free_hit_squad(
                 gw=gw,

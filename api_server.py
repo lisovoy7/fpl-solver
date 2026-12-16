@@ -580,6 +580,13 @@ class OptimizeRequest(BaseModel):
     force_free_hit_gw: Optional[int] = None
     force_bench_boost_gw: Optional[int] = None
     force_triple_captain_gw: Optional[int] = None
+    # Gameweeks in which a specific chip must NOT be played, while still allowing
+    # the optimizer to place that chip in other gameweeks of the horizon.
+    # Gameweeks outside the solved horizon are ignored; the caller validates them.
+    no_wildcard_gws: list[int] = Field(default_factory=list)
+    no_free_hit_gws: list[int] = Field(default_factory=list)
+    no_bench_boost_gws: list[int] = Field(default_factory=list)
+    no_triple_captain_gws: list[int] = Field(default_factory=list)
     # Chip-usage state. Auto-detected from the FPL API when left as None; set a value
     # to override, e.g. 2 to hide a chip from the solver and save it for later.
     wildcards_used: Optional[int] = Field(default=None, ge=0, le=2)
@@ -618,6 +625,21 @@ class OptimizeRequest(BaseModel):
     # because the candidate weeks are near-ties. None disables pruning (full
     # enumeration); ignored when a specific FH week is forced.
     fh_top_k: Optional[int] = Field(default=5, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def _validate_chip_blocks(self) -> "OptimizeRequest":
+        pairs = (
+            ("wildcard", self.force_wildcard_gw, self.no_wildcard_gws),
+            ("free_hit", self.force_free_hit_gw, self.no_free_hit_gws),
+            ("bench_boost", self.force_bench_boost_gw, self.no_bench_boost_gws),
+            ("triple_captain", self.force_triple_captain_gw, self.no_triple_captain_gws),
+        )
+        for chip, forced_gw, blocked_gws in pairs:
+            if forced_gw is not None and forced_gw in blocked_gws:
+                raise ValueError(
+                    f"{chip} cannot be both forced and blocked in GW{forced_gw}"
+                )
+        return self
 
 
 class SquadRequest(BaseModel):
@@ -1886,6 +1908,9 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             force_bench_boost_gw=req.force_bench_boost_gw,
             force_triple_captain_gw=req.force_triple_captain_gw,
             force_wildcard_gw=req.force_wildcard_gw,
+            no_free_hit_gws=req.no_free_hit_gws,
+            no_bench_boost_gws=req.no_bench_boost_gws,
+            no_triple_captain_gws=req.no_triple_captain_gws,
         )
 
     if len(chip_scenarios) > req.max_scenarios:
@@ -1911,6 +1936,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             forced_vice_captain_players=forced_vice_captain_tuples,
             non_playing_players=non_playing_tuples,
             forced_formation=forced_formation_dict,
+            blocked_gws=req.no_free_hit_gws,
         )
 
     policy = _solver_policy()
@@ -1975,6 +2001,8 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         "banned_players": banned_owned,
         "no_transfer_gws": list(req.no_transfer_gws),
         "rolled_transfers": [(e.gw, e.count) for e in req.rolled_transfers],
+        "no_wildcard_gws": list(req.no_wildcard_gws),
+        "no_bench_boost_gws": list(req.no_bench_boost_gws),
         "first_gw_penalty": -1,
         "future_gw_penalty": float(policy.get("future_gw_transfer_penalty", 0.0)),
         "round_trip_penalty": float(policy.get("round_trip_penalty", -2.5)),
@@ -2106,11 +2134,13 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         start_gw=current_gw, planning_horizon=horizon,
         used_first_half=0 if defer_bb_first else 1,
         used_second_half=0 if defer_bb_second else 1,
+        blocked_gws=req.no_bench_boost_gws,
     ) if defer_bench_boost else []
     tc_gws = triple_captain_candidate_gws(
         start_gw=current_gw, planning_horizon=horizon,
         used_first_half=0 if defer_tc_first else 1,
         used_second_half=0 if defer_tc_second else 1,
+        blocked_gws=req.no_triple_captain_gws,
     ) if defer_triple_captain else []
 
     def _place_bb_tc(result: dict) -> Tuple[Optional[int], Optional[int], float]:
