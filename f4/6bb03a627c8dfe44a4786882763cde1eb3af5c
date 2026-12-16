@@ -1,0 +1,19 @@
+api_server.py
+  s_2d9e3bca627486::t_d52aa882202ef8 84,86,103,105
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "f46bb03a627c8dfe44a4786882763cde1eb3af5c",
+  "prompts": {},
+  "sessions": {
+    "s_2d9e3bca627486": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "0c9c416d-91ef-4158-887a-8559944035b4",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
