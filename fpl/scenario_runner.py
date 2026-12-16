@@ -110,6 +110,8 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
         rolled_transfers=ctx.get("rolled_transfers"),
         wildcard_rate=ctx.get("wildcard_rate", 0.0),
         forced_formation=ctx.get("forced_formation"),
+        no_wildcard_gws=ctx.get("no_wildcard_gws"),
+        no_bench_boost_gws=ctx.get("no_bench_boost_gws"),
     )
     solver.load_predictions(ctx["predictions"])
     if len(solver.predictions) == 0:
