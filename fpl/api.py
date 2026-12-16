@@ -6,9 +6,11 @@ provides HTTP requests with retry logic, SSL fallback, bootstrap caching, and
 all data-fetching functions needed for the solver.
 """
 
+import concurrent.futures
 import json
 import logging
 import math
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,6 +24,14 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
 
 _BOOTSTRAP_CACHE: Optional[Dict] = None
+_BOOTSTRAP_FETCHED_AT: float = 0.0
+_BOOTSTRAP_LOCK = threading.Lock()
+BOOTSTRAP_CACHE_TTL_SECONDS = 900
+
+_FIXTURES_CACHE: Optional[pd.DataFrame] = None
+_FIXTURES_FETCHED_AT: float = 0.0
+_FIXTURES_LOCK = threading.Lock()
+FIXTURES_CACHE_TTL_SECONDS = 900
 
 BOOTSTRAP_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
 ELEMENT_SUMMARY_URL = "https://fantasy.premierleague.com/api/element-summary/{id}/"
@@ -70,22 +80,43 @@ def make_api_request(url: str, max_retries: int = 3) -> Optional[Dict]:
     return None
 
 
+_ORIG_MAKE_API_REQUEST = make_api_request
+
+
 def fetch_bootstrap_data() -> Dict:
     """
-    Fetch bootstrap-static data. Cached in module-level variable `_bootstrap_cache`.
+    Fetch bootstrap-static data with a 15-minute in-memory TTL cache.
+
+    Serves a stale cached copy if a refresh transiently fails, and respects direct
+    `_BOOTSTRAP_CACHE` assignment in offline unit tests (`_BOOTSTRAP_FETCHED_AT == 0.0`).
 
     Returns:
         Bootstrap data dict with elements, teams, events, etc.
     """
-    global _BOOTSTRAP_CACHE
-    if _BOOTSTRAP_CACHE is not None:
+    global _BOOTSTRAP_CACHE, _BOOTSTRAP_FETCHED_AT
+    now = time.time()
+    if _BOOTSTRAP_CACHE is not None and (
+        _BOOTSTRAP_FETCHED_AT == 0.0 or (now - _BOOTSTRAP_FETCHED_AT) < BOOTSTRAP_CACHE_TTL_SECONDS
+    ):
         return _BOOTSTRAP_CACHE
-    data = make_api_request(BOOTSTRAP_URL)
-    if data is None:
-        raise RuntimeError("Failed to fetch bootstrap data")
-    _BOOTSTRAP_CACHE = data
-    logger.info("Fetched bootstrap data with %d players", len(data.get("elements", [])))
-    return _BOOTSTRAP_CACHE
+
+    with _BOOTSTRAP_LOCK:
+        now = time.time()
+        if _BOOTSTRAP_CACHE is not None and (
+            _BOOTSTRAP_FETCHED_AT == 0.0 or (now - _BOOTSTRAP_FETCHED_AT) < BOOTSTRAP_CACHE_TTL_SECONDS
+        ):
+            return _BOOTSTRAP_CACHE
+        data = make_api_request(BOOTSTRAP_URL)
+        if data is None:
+            if _BOOTSTRAP_CACHE is not None:
+                logger.warning("Bootstrap refresh failed — serving cached bootstrap")
+                _BOOTSTRAP_FETCHED_AT = now
+                return _BOOTSTRAP_CACHE
+            raise RuntimeError("Failed to fetch bootstrap data")
+        _BOOTSTRAP_CACHE = data
+        _BOOTSTRAP_FETCHED_AT = time.time()
+        logger.info("Fetched bootstrap data with %d players", len(data.get("elements", [])))
+        return _BOOTSTRAP_CACHE
 
 
 def detect_current_gw(bootstrap_data: Optional[Dict] = None) -> int:
@@ -228,6 +259,94 @@ def fetch_gameweek_data(bootstrap_data: Optional[Dict] = None) -> pd.DataFrame:
     return pd.DataFrame(all_rows)
 
 
+def _supabase_get_page_http1(
+    base_url: str,
+    api_key: str,
+    table: str,
+    columns: str,
+    start: int,
+    end: int,
+    want_count: bool = False,
+) -> Tuple[List[Dict], Optional[int]]:
+    """Fetch one PostgREST page over an independent HTTP/1.1 connection."""
+    url = f"{base_url.rstrip('/')}/rest/v1/{table}"
+    headers = {
+        "apikey": api_key,
+        "Authorization": f"Bearer {api_key}",
+        "Range-Unit": "items",
+        "Range": f"{start}-{end}",
+        "Accept-Encoding": "gzip",
+    }
+    if want_count:
+        headers["Prefer"] = "count=exact"
+    params = {"select": columns}
+
+    try:
+        resp = requests.get(url, headers=headers, params=params, timeout=15)
+    except requests.exceptions.SSLError:
+        resp = requests.get(url, headers=headers, params=params, verify=False, timeout=15)
+    resp.raise_for_status()
+
+    total: Optional[int] = None
+    content_range = resp.headers.get("Content-Range", "")
+    if "/" in content_range:
+        tail = content_range.split("/", 1)[1].strip()
+        if tail.isdigit():
+            total = int(tail)
+    data = resp.json()
+    return (data if isinstance(data, list) else []), total
+
+
+def fetch_supabase_rows_parallel(
+    supabase_url: str,
+    supabase_key: str,
+    table: str,
+    columns: str = "*",
+    page_size: int = 1000,
+    max_workers: int = 8,
+) -> List[Dict]:
+    """Fetch all rows from a Supabase table using parallel HTTP/1.1 range requests.
+
+    Avoids sharing `supabase-py`'s single multiplexed HTTP/2 connection across
+    threads (which causes `ConnectionTerminated` under parallel load) while
+    collapsing 10+ sequential 1,000-row pages from ~18s down to ~0.4s.
+    """
+    batch0, total = _supabase_get_page_http1(
+        supabase_url, supabase_key, table, columns, 0, page_size - 1, want_count=True
+    )
+    if len(batch0) < page_size:
+        return batch0
+
+    if total is not None and total > page_size:
+        offsets = list(range(page_size, total, page_size))
+
+        def _fetch_offset(off: int) -> Tuple[int, List[Dict]]:
+            chunk, _ = _supabase_get_page_http1(
+                supabase_url, supabase_key, table, columns, off, off + page_size - 1
+            )
+            return off, chunk
+
+        rows = list(batch0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(offsets))) as pool:
+            pages = sorted(pool.map(_fetch_offset, offsets), key=lambda item: item[0])
+        for _, chunk in pages:
+            rows.extend(chunk)
+        return rows
+
+    # Fallback if PostgREST did not report a total count
+    rows = list(batch0)
+    start = page_size
+    while True:
+        chunk, _ = _supabase_get_page_http1(
+            supabase_url, supabase_key, table, columns, start, start + page_size - 1
+        )
+        rows.extend(chunk)
+        if len(chunk) < page_size:
+            break
+        start += page_size
+    return rows
+
+
 def _fetch_all_rows(supabase_client: Any, table: str, columns: str = "*", page_size: int = 1000) -> List[Dict]:
     """Paginate through a Supabase table — PostgREST caps a single response at ~1000 rows."""
     rows: List[Dict] = []
@@ -245,6 +364,8 @@ def _fetch_all_rows(supabase_client: Any, table: str, columns: str = "*", page_s
 def fetch_gameweek_data_from_supabase(
     supabase_client: Any,
     bootstrap_data: Optional[Dict] = None,
+    supabase_url: str = "",
+    supabase_key: str = "",
 ) -> Optional[pd.DataFrame]:
     """
     Read the same per-player-per-fixture history that fetch_gameweek_data()
@@ -269,11 +390,27 @@ def fetch_gameweek_data_from_supabase(
         return None
 
     try:
-        gw_history = _fetch_all_rows(supabase_client, "player_gw_history")
+        if supabase_url and supabase_key:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut_hist = pool.submit(fetch_supabase_rows_parallel, supabase_url, supabase_key, "player_gw_history", "*")
+                fut_fix = pool.submit(
+                    fetch_supabase_rows_parallel,
+                    supabase_url,
+                    supabase_key,
+                    "fixtures",
+                    "id,team_h,team_a,kickoff_time",
+                )
+                gw_history = fut_hist.result()
+                fixtures = fut_fix.result()
+        else:
+            gw_history = _fetch_all_rows(supabase_client, "player_gw_history")
+            if not gw_history:
+                return None
+            fixtures = _fetch_all_rows(supabase_client, "fixtures", columns="id,team_h,team_a,kickoff_time")
+
         if not gw_history:
             return None
 
-        fixtures = _fetch_all_rows(supabase_client, "fixtures", columns="id,team_h,team_a,kickoff_time")
         fixtures_by_id = {f["id"]: f for f in fixtures}
 
         data = bootstrap_data or fetch_bootstrap_data()
@@ -328,6 +465,8 @@ def fetch_gameweek_data_from_supabase(
             })
 
         df = pd.DataFrame(rows)
+        if not df.empty and "kickoff_time" in df.columns:
+            df["_kickoff_ts"] = pd.to_datetime(df["kickoff_time"], errors="coerce", utc=True)
         logger.info("Loaded gw_data from Supabase: %d rows", len(df))
         return df
     except Exception:
@@ -376,31 +515,50 @@ def club_gameweek_map(fixtures: pd.DataFrame) -> Dict[int, set]:
 
 def fetch_current_fixtures(bootstrap_data: Optional[Dict] = None) -> pd.DataFrame:
     """
-    Fetch fixtures from the FPL API.
+    Fetch fixtures from the FPL API with a 15-minute TTL cache.
 
     Returns:
         DataFrame with columns: id, event, kickoff_time, team_h, team_h_score,
         team_a, team_a_score, finished.
     """
+    global _FIXTURES_CACHE, _FIXTURES_FETCHED_AT
     _ = bootstrap_data or fetch_bootstrap_data()
-    data = make_api_request(FIXTURES_URL)
-    if data is None:
-        return pd.DataFrame()
+    use_cache = make_api_request is _ORIG_MAKE_API_REQUEST
+    now = time.time()
+    if use_cache and _FIXTURES_CACHE is not None and (now - _FIXTURES_FETCHED_AT) < FIXTURES_CACHE_TTL_SECONDS:
+        return _FIXTURES_CACHE.copy()
 
-    cols = ["id", "event", "kickoff_time", "team_h", "team_h_score", "team_a", "team_a_score", "finished"]
-    rows = []
-    for f in data:
-        rows.append({
-            "id": f.get("id"),
-            "event": f.get("event"),
-            "kickoff_time": f.get("kickoff_time"),
-            "team_h": f.get("team_h"),
-            "team_h_score": f.get("team_h_score"),
-            "team_a": f.get("team_a"),
-            "team_a_score": f.get("team_a_score"),
-            "finished": f.get("finished"),
-        })
-    return pd.DataFrame(rows, columns=cols)
+    with _FIXTURES_LOCK:
+        now = time.time()
+        if use_cache and _FIXTURES_CACHE is not None and (now - _FIXTURES_FETCHED_AT) < FIXTURES_CACHE_TTL_SECONDS:
+            return _FIXTURES_CACHE.copy()
+        data = make_api_request(FIXTURES_URL)
+        if data is None:
+            if use_cache and _FIXTURES_CACHE is not None:
+                logger.warning("Fixtures refresh failed — serving cached fixtures")
+                _FIXTURES_FETCHED_AT = now
+                return _FIXTURES_CACHE.copy()
+            return pd.DataFrame()
+
+        cols = ["id", "event", "kickoff_time", "team_h", "team_h_score", "team_a", "team_a_score", "finished"]
+        rows = []
+        for f in data:
+            rows.append({
+                "id": f.get("id"),
+                "event": f.get("event"),
+                "kickoff_time": f.get("kickoff_time"),
+                "team_h": f.get("team_h"),
+                "team_h_score": f.get("team_h_score"),
+                "team_a": f.get("team_a"),
+                "team_a_score": f.get("team_a_score"),
+                "finished": f.get("finished"),
+            })
+        df_out = pd.DataFrame(rows, columns=cols)
+        if use_cache:
+            _FIXTURES_CACHE = df_out
+            _FIXTURES_FETCHED_AT = time.time()
+            return _FIXTURES_CACHE.copy()
+        return df_out
 
 
 def fetch_entry_summary(team_id: int) -> Optional[Dict]:

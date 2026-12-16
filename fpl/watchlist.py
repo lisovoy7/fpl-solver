@@ -32,9 +32,14 @@ def _played_only(df: pd.DataFrame) -> pd.DataFrame:
     pre-season proxy path synthesises rows without one, and there a permissive filter is
     correct anyway (the window is empty and eligibility is effectively off).
     """
-    if "kickoff_time" not in df.columns or df.empty:
+    if df.empty:
         return df
-    kickoff = pd.to_datetime(df["kickoff_time"], errors="coerce", utc=True)
+    if "_kickoff_ts" in df.columns:
+        kickoff = df["_kickoff_ts"]
+    elif "kickoff_time" in df.columns:
+        kickoff = pd.to_datetime(df["kickoff_time"], errors="coerce", utc=True)
+    else:
+        return df
     if kickoff.isna().all():
         return df
     cutoff = pd.Timestamp.now(tz="UTC") - ASSUMED_MATCH_DURATION

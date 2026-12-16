@@ -7,7 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /app/output
+RUN mkdir -p /app/output && python -m compileall -q /usr/local/lib/python3.11 /app
 
 EXPOSE 8080
 

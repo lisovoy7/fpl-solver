@@ -10,7 +10,6 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 logger = logging.getLogger(__name__)
 
@@ -724,11 +723,15 @@ def _calculate_defensive_probability(
             std_dev = pop_std
 
         if std_dev > 0:
+            from scipy import stats
+
             prob = 1 - stats.norm.cdf(threshold, predicted_value, std_dev)
             return max(0.0, min(1.0, prob))
         return 1.0 if predicted_value >= threshold else 0.0
 
     if pop_std > 0:
+        from scipy import stats
+
         prob = 1 - stats.norm.cdf(threshold, predicted_value, pop_std)
         return max(0.0, min(1.0, prob))
     return 1.0 if predicted_value >= threshold else 0.0
