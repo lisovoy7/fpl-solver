@@ -357,6 +357,269 @@ LINEUP_CONSTRAINTS = {"GK": (1, 1), "DEF": (3, 5), "MID": (2, 5), "FWD": (1, 3)}
 TOTAL_SQUAD_SIZE = 15
 TOTAL_LINEUP_SIZE = 11
 MAX_PLAYERS_PER_CLUB = 3
+POSITION_BY_ELEMENT_TYPE = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD"}
+FH_FODDER_PENALTY = 0.5
+
+
+def build_free_hit_bench_fodder_df(
+    bootstrap: Optional[Dict],
+    excluded_players: Optional[List[int]] = None,
+    max_per_position: int = 12,
+) -> pd.DataFrame:
+    """
+    Build a small fallback DataFrame of the cheapest available bench-fodder players
+    per position (at most one per club per position) from `bootstrap`.
+
+    Used only when the regular-starter candidate pool (`watchlist_players`) cannot
+    form a feasible 15-man Free Hit squad (e.g. the user locked 11 expensive starters
+    whose remaining budget only fits minimum-price £3.8m–£4.2m bench fodder).
+    """
+    cols = ["element", "name", "position", "player_team_id", "value", "predicted_points"]
+    if not bootstrap:
+        return pd.DataFrame(columns=cols)
+
+    excluded = {int(p) for p in (excluded_players or [])}
+    by_pos: Dict[str, List[Dict]] = {"GK": [], "DEF": [], "MID": [], "FWD": []}
+
+    for e in bootstrap.get("elements", []):
+        if "id" not in e:
+            continue
+        pid = int(e["id"])
+        if pid in excluded:
+            continue
+        if e.get("status") != "a":
+            continue
+        pos = POSITION_BY_ELEMENT_TYPE.get(e.get("element_type"))
+        team = e.get("team")
+        cost = e.get("now_cost")
+        if pos is None or team is None or cost is None:
+            continue
+        name = f"{e.get('first_name', '')} {e.get('second_name', '')}".strip() or e.get("web_name", f"Player_{pid}")
+        by_pos[pos].append(
+            {
+                "element": pid,
+                "name": name,
+                "position": pos,
+                "player_team_id": int(team),
+                "value": float(cost),
+                "predicted_points": 0.0,
+            }
+        )
+
+    rows: List[Dict] = []
+    for pos in ["GK", "DEF", "MID", "FWD"]:
+        seen_teams = set()
+        for row in sorted(by_pos[pos], key=lambda r: (r["value"], r["element"])):
+            if row["player_team_id"] in seen_teams:
+                continue
+            seen_teams.add(row["player_team_id"])
+            rows.append(row)
+            if len(seen_teams) >= max_per_position:
+                break
+
+    return pd.DataFrame(rows, columns=cols)
+
+
+def needs_main_pool_bench_fodder(
+    start_gw: int,
+    planning_horizon: int,
+    budget: float,
+    watchlist_players: List[int],
+    bootstrap: Optional[Dict],
+    current_squad: Optional[List[int]] = None,
+    selling_discounts: Optional[Dict[int, float]] = None,
+    bank: Optional[float] = None,
+    forced_lineup_players: Optional[List[Tuple[int, List[int]]]] = None,
+    forced_bench_players: Optional[List[Tuple[int, List[int]]]] = None,
+    forced_squad_players: Optional[List[Tuple[int, List[int]]]] = None,
+    forced_captain_players: Optional[List[Tuple[int, List[int]]]] = None,
+    forced_vice_captain_players: Optional[List[Tuple[int, List[int]]]] = None,
+    force_free_hit_gw: Optional[int] = None,
+) -> bool:
+    """
+    Check whether any non-Free-Hit gameweek in the horizon has forced picks whose
+    minimum 15-man squad cost using only `watchlist_players` exceeds `budget`
+    (or cannot fill 2 GK, 5 DEF, 5 MID, 3 FWD within 3 per club).
+
+    Returns False whenever there are no forced picks or when regular starters in
+    `watchlist_players` can already form a legal 15-man squad around the forced picks
+    within `budget`.
+    """
+    if not bootstrap or not isinstance(bootstrap, dict):
+        return False
+
+    forced_by_gw: Dict[int, set] = {}
+    for entries in (
+        forced_lineup_players,
+        forced_bench_players,
+        forced_squad_players,
+        forced_captain_players,
+        forced_vice_captain_players,
+    ):
+        for pid, gws in (entries or []):
+            for gw in (gws or []):
+                if start_gw <= gw < start_gw + planning_horizon and gw != force_free_hit_gw:
+                    forced_by_gw.setdefault(int(gw), set()).add(int(pid))
+
+    if not forced_by_gw:
+        return False
+
+    owned_set = {int(p) for p in (current_squad or [])}
+    discounts = selling_discounts or {}
+    meta: Dict[int, Tuple[str, int, float]] = {}
+    for el in bootstrap.get("elements", []):
+        pid = el.get("id")
+        pos = POSITION_BY_ELEMENT_TYPE.get(el.get("element_type"))
+        team = el.get("team")
+        cost = el.get("now_cost")
+        if pid is None or pos is None or team is None or cost is None:
+            continue
+        pid_int = int(pid)
+        eff_cost = (
+            max(0.0, float(cost) - float(discounts.get(pid_int, 0.0)))
+            if pid_int in owned_set
+            else float(cost)
+        )
+        meta[pid_int] = (pos, int(team), eff_cost)
+
+    watchlist_set = {int(p) for p in watchlist_players if int(p) in meta}
+    effective_budget = (
+        float(bank) + sum(meta[p][2] for p in owned_set if p in meta)
+        if bank is not None and owned_set
+        else float(budget)
+    )
+
+    for _gw, forced_set in sorted(forced_by_gw.items()):
+        if not forced_set or len(forced_set) > TOTAL_SQUAD_SIZE:
+            continue
+        if any(pid not in meta for pid in forced_set):
+            continue
+
+        pos_counts = {"GK": 0, "DEF": 0, "MID": 0, "FWD": 0}
+        club_counts: Dict[int, int] = {}
+        forced_cost = 0.0
+        invalid_shape = False
+        for pid in forced_set:
+            pos, team, eff_cost = meta[pid]
+            pos_counts[pos] += 1
+            club_counts[team] = club_counts.get(team, 0) + 1
+            forced_cost += eff_cost
+            if pos_counts[pos] > SQUAD_COMPOSITION[pos] or club_counts[team] > MAX_PLAYERS_PER_CLUB:
+                invalid_shape = True
+                break
+        if invalid_shape:
+            continue
+
+        filler_cost = 0.0
+        for pos in ("GK", "DEF", "MID", "FWD"):
+            needed = SQUAD_COMPOSITION[pos] - pos_counts[pos]
+            if needed <= 0:
+                continue
+            candidates = sorted(
+                (
+                    (meta[pid][2], meta[pid][1], pid)
+                    for pid in watchlist_set
+                    if pid not in forced_set and meta[pid][0] == pos
+                ),
+                key=lambda item: (item[0], item[2]),
+            )
+            picked = 0
+            for cost_val, team_id, _pid in candidates:
+                if picked >= needed:
+                    break
+                if club_counts.get(team_id, 0) >= MAX_PLAYERS_PER_CLUB:
+                    continue
+                filler_cost += cost_val
+                club_counts[team_id] = club_counts.get(team_id, 0) + 1
+                picked += 1
+            if picked < needed:
+                return True
+
+        if forced_cost + filler_cost > effective_budget + 1e-6:
+            return True
+
+    return False
+
+
+def _supplement_missing_players(
+    gw_data: pd.DataFrame,
+    target_ids: List[int],
+    predictions_df: pd.DataFrame,
+    gw_data_df: pd.DataFrame,
+    gw_prices_df: pd.DataFrame,
+    bench_fodder_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """
+    Ensure every player in `target_ids` who has metadata in `predictions_df`,
+    `gw_data_df`, or `bench_fodder_df` is present in `gw_data` (with 0.0 points
+    when absent from target-GW predictions, e.g. 0-minute or blank-GW players).
+    """
+    present = set(gw_data["element"].tolist()) if not gw_data.empty else set()
+    missing = [int(pid) for pid in dict.fromkeys(target_ids) if int(pid) not in present]
+    if not missing:
+        return gw_data
+
+    price_map = dict(zip(gw_prices_df["element"], gw_prices_df["value"]))
+    meta_by_id: Dict[int, Dict] = {}
+
+    if bench_fodder_df is not None and not bench_fodder_df.empty:
+        for _, r in bench_fodder_df[bench_fodder_df["element"].isin(missing)].iterrows():
+            pid = int(r["element"])
+            meta_by_id[pid] = {
+                "element": pid,
+                "name": r["name"],
+                "position": r["position"],
+                "player_team_id": r["player_team_id"],
+                "value": price_map.get(pid, r["value"]),
+                "predicted_points": 0.0,
+            }
+
+    still_missing = [pid for pid in missing if pid not in meta_by_id]
+    if still_missing and not predictions_df.empty:
+        sub = predictions_df[predictions_df["element"].isin(still_missing)].drop_duplicates(
+            subset=["element"], keep="last"
+        )
+        for _, r in sub.iterrows():
+            pid = int(r["element"])
+            val = price_map.get(pid)
+            if val is not None and pd.notna(val):
+                meta_by_id[pid] = {
+                    "element": pid,
+                    "name": r.get("name", f"Player_{pid}"),
+                    "position": r.get("position"),
+                    "player_team_id": r.get("player_team_id"),
+                    "value": val,
+                    "predicted_points": 0.0,
+                }
+
+    still_missing = [pid for pid in missing if pid not in meta_by_id]
+    team_col = (
+        "player_team_id"
+        if "player_team_id" in gw_data_df.columns
+        else ("team" if "team" in gw_data_df.columns else None)
+    )
+    if still_missing and "position" in gw_data_df.columns and team_col is not None:
+        sub = gw_data_df[gw_data_df["element"].isin(still_missing)].drop_duplicates(
+            subset=["element"], keep="last"
+        )
+        for _, r in sub.iterrows():
+            pid = int(r["element"])
+            val = price_map.get(pid, r.get("value"))
+            if val is not None and pd.notna(val) and pd.notna(r.get("position")) and pd.notna(r.get(team_col)):
+                meta_by_id[pid] = {
+                    "element": pid,
+                    "name": r.get("name", f"Player_{pid}"),
+                    "position": r["position"],
+                    "player_team_id": r[team_col],
+                    "value": val,
+                    "predicted_points": 0.0,
+                }
+
+    if not meta_by_id:
+        return gw_data
+
+    extra_df = pd.DataFrame([meta_by_id[pid] for pid in missing if pid in meta_by_id])
+    return pd.concat([gw_data, extra_df], ignore_index=True)
 
 
 def calculate_optimal_free_hit_squad(
@@ -373,6 +636,7 @@ def calculate_optimal_free_hit_squad(
     points_multiplier_override: Optional[List[Tuple[int, float]]] = None,
     non_playing_players: Optional[List[Tuple[int, List[int]]]] = None,
     forced_formation: Optional[Dict[str, int]] = None,
+    bench_fodder_df: Optional[pd.DataFrame] = None,
 ) -> Dict:
     """
     Calculate optimal Free Hit squad for a gameweek.
@@ -387,10 +651,56 @@ def calculate_optimal_free_hit_squad(
     """
     logger.debug("Calculating optimal Free Hit squad for GW %d", gw)
 
-    # Filter predictions for target GW and watchlist
+    # Forced players for this GW — never filter by watchlist_players here, so a
+    # forced player missing from the pool makes the solve honestly Infeasible
+    # instead of being silently dropped.
+    forced_players: List[int] = []
+    if forced_lineup_players:
+        for player_id, gw_list in forced_lineup_players:
+            if gw in gw_list:
+                forced_players.append(player_id)
+
+    forced_bench_for_gw: List[int] = []
+    if forced_bench_players:
+        for player_id, gw_list in forced_bench_players:
+            if gw in gw_list and player_id not in forced_players:
+                forced_bench_for_gw.append(player_id)
+
+    forced_squad_for_gw: List[int] = []
+    if forced_squad_players:
+        for player_id, gw_list in forced_squad_players:
+            if gw in gw_list:
+                forced_squad_for_gw.append(player_id)
+
+    forced_captain_for_gw: Optional[int] = None
+    if forced_captain_players:
+        for player_id, gw_list in forced_captain_players:
+            if gw in gw_list:
+                forced_captain_for_gw = player_id
+                break
+
+    forced_vice_captain_for_gw: Optional[int] = None
+    if forced_vice_captain_players:
+        for player_id, gw_list in forced_vice_captain_players:
+            if gw in gw_list and player_id != forced_captain_for_gw:
+                forced_vice_captain_for_gw = player_id
+                break
+
+    all_forced_for_gw = list(
+        dict.fromkeys(
+            forced_players
+            + forced_bench_for_gw
+            + forced_squad_for_gw
+            + ([forced_captain_for_gw] if forced_captain_for_gw is not None else [])
+            + ([forced_vice_captain_for_gw] if forced_vice_captain_for_gw is not None else [])
+        )
+    )
+    pass1_pool = set(watchlist_players) | set(all_forced_for_gw)
+
+    # Filter predictions for target GW and watchlist/forced pool
     gw_predictions = predictions_df[
         (predictions_df["event"] == gw)
-        & (predictions_df["element"].isin(watchlist_players))
+        & (predictions_df["element"].isin(pass1_pool))
     ].copy()
 
     if len(gw_predictions) == 0:
@@ -412,7 +722,9 @@ def calculate_optimal_free_hit_squad(
     )
 
     # Merge predictions with prices and aggregate by element
-    gw_data = gw_predictions.merge(gw_prices_df, on="element", how="left")
+    gw_data = gw_predictions.drop(columns=["value"], errors="ignore").merge(
+        gw_prices_df, on="element", how="left"
+    )
     gw_data = gw_data.groupby("element").agg(
         {
             "name": "first",
@@ -422,6 +734,18 @@ def calculate_optimal_free_hit_squad(
             "predicted_points": "sum",
         }
     ).reset_index()
+
+    # Ensure any forced player (e.g. 0-minute bench keeper or blank-GW player)
+    # is present in gw_data with 0.0 points if he has no prediction row for this GW.
+    if all_forced_for_gw:
+        gw_data = _supplement_missing_players(
+            gw_data,
+            all_forced_for_gw,
+            predictions_df,
+            gw_data_df,
+            gw_prices_df,
+            bench_fodder_df=bench_fodder_df,
+        )
 
     logger.debug("Found %d unique players with predictions for GW %d", len(gw_data), gw)
 
@@ -440,43 +764,6 @@ def calculate_optimal_free_hit_squad(
                 if mask.any():
                     gw_data.loc[mask, "predicted_points"] = 0
 
-    # Forced lineup players for this GW
-    forced_players: List[int] = []
-    if forced_lineup_players:
-        for player_id, gw_list in forced_lineup_players:
-            if gw in gw_list and player_id in watchlist_players:
-                forced_players.append(player_id)
-
-    forced_bench_for_gw: List[int] = []
-    if forced_bench_players:
-        for player_id, gw_list in forced_bench_players:
-            if gw in gw_list and player_id in watchlist_players and player_id not in forced_players:
-                forced_bench_for_gw.append(player_id)
-
-    forced_squad_for_gw: List[int] = []
-    if forced_squad_players:
-        for player_id, gw_list in forced_squad_players:
-            if gw in gw_list and player_id in watchlist_players:
-                forced_squad_for_gw.append(player_id)
-
-    forced_captain_for_gw: Optional[int] = None
-    if forced_captain_players:
-        for player_id, gw_list in forced_captain_players:
-            if gw in gw_list and player_id in watchlist_players:
-                forced_captain_for_gw = player_id
-                break
-
-    forced_vice_captain_for_gw: Optional[int] = None
-    if forced_vice_captain_players:
-        for player_id, gw_list in forced_vice_captain_players:
-            if (
-                gw in gw_list
-                and player_id in watchlist_players
-                and player_id != forced_captain_for_gw
-            ):
-                forced_vice_captain_for_gw = player_id
-                break
-
     solution = _solve_free_hit_milp(
         gw_data,
         budget,
@@ -488,6 +775,54 @@ def calculate_optimal_free_hit_squad(
         forced_vice_captain=forced_vice_captain_for_gw,
         forced_formation=forced_formation,
     )
+
+    # Fallback: when the regular-starter pool cannot form a feasible 15-man squad
+    # (e.g. 11 forced starters leave too little budget for 4 regular-starter bench
+    # players), supplement the pool with cheap available bench fodder (forced to
+    # the bench at 0 points, with a small penalty so the solver uses as few fodder
+    # slots as possible and keeps real regular starters in the remaining bench slots).
+    if solution["status"] != "Optimal" and bench_fodder_df is not None and not bench_fodder_df.empty:
+        present_ids = set(gw_data["element"].tolist())
+        extra_fodder_ids = [
+            int(pid)
+            for pid in bench_fodder_df["element"].tolist()
+            if int(pid) not in present_ids
+        ]
+        if extra_fodder_ids:
+            expanded_gw_data = _supplement_missing_players(
+                gw_data,
+                extra_fodder_ids,
+                predictions_df,
+                gw_data_df,
+                gw_prices_df,
+                bench_fodder_df=bench_fodder_df,
+            )
+            starter_forced_ids = set(forced_players)
+            if forced_captain_for_gw is not None:
+                starter_forced_ids.add(forced_captain_for_gw)
+            if forced_vice_captain_for_gw is not None:
+                starter_forced_ids.add(forced_vice_captain_for_gw)
+            fodder_only = set(extra_fodder_ids) - starter_forced_ids
+            fallback_solution = _solve_free_hit_milp(
+                expanded_gw_data,
+                budget,
+                forced_players,
+                gw,
+                forced_bench_players=forced_bench_for_gw,
+                forced_squad_players=forced_squad_for_gw,
+                forced_captain=forced_captain_for_gw,
+                forced_vice_captain=forced_vice_captain_for_gw,
+                forced_formation=forced_formation,
+                fodder_only_players=fodder_only,
+            )
+            if fallback_solution["status"] == "Optimal":
+                logger.info(
+                    "Free Hit GW %d solved via cheap bench-fodder fallback (%.1f points, %.1fM squad)",
+                    gw,
+                    fallback_solution["total_points"],
+                    fallback_solution["squad_cost"] / 10,
+                )
+                solution = fallback_solution
 
     if solution["status"] == "Optimal":
         logger.debug(
@@ -516,9 +851,31 @@ def _solve_free_hit_milp(
     forced_formation: Optional[Dict[str, int]] = None,
     bench_gk_weight: float = FH_BENCH_GK_WEIGHT,
     bench_top2_outfield_weight: float = FH_BENCH_TOP2_OUTFIELD_WEIGHT,
+    fodder_only_players: Optional[set] = None,
 ) -> Dict:
     """Solve the Free Hit MILP: maximize lineup + captain + weighted bench cover."""
     players = gw_data["element"].tolist()
+    player_set = set(players)
+
+    required_forced = (
+        list(forced_players or [])
+        + list(forced_bench_players or [])
+        + list(forced_squad_players or [])
+        + ([forced_captain] if forced_captain is not None else [])
+        + ([forced_vice_captain] if forced_vice_captain is not None else [])
+    )
+    if any(p not in player_set for p in required_forced):
+        return {
+            "status": "Infeasible",
+            "squad": [],
+            "lineup": [],
+            "captain": None,
+            "total_points": 0,
+            "squad_cost": 0,
+            "unused_budget": budget,
+            "squad_details": {},
+        }
+
     positions = gw_data.set_index("element")["position"].to_dict()
     costs = gw_data.set_index("element")["value"].to_dict()
     points = gw_data.set_index("element")["predicted_points"].to_dict()
@@ -550,6 +907,12 @@ def _solve_free_hit_milp(
         obj_terms.extend(
             bench_top2_outfield_weight * points[p] * b_top[p]
             for p in outfield_players
+        )
+    if fodder_only_players:
+        obj_terms.extend(
+            -(FH_FODDER_PENALTY + 0.001 * costs[p]) * x[p]
+            for p in players
+            if p in fodder_only_players
         )
     prob += pulp.lpSum(obj_terms)
 
@@ -628,6 +991,12 @@ def _solve_free_hit_milp(
     for p in (forced_squad_players or []):
         if p in players:
             prob += x[p] == 1
+
+    # Fallback bench fodder may only occupy bench slots, never the starting XI
+    if fodder_only_players:
+        for p in fodder_only_players:
+            if p in player_set and p not in starter_forced:
+                prob += y[p] == 0
 
     try:
         from fpl.highs_fast import solve_pulp_milp_highs
@@ -714,6 +1083,7 @@ def calculate_free_hit_benefits_for_horizon(
     non_playing_players: Optional[List[Tuple[int, List[int]]]] = None,
     forced_formation: Optional[Dict[str, int]] = None,
     blocked_gws: Optional[List[int]] = None,
+    bench_fodder_df: Optional[pd.DataFrame] = None,
 ) -> Dict[int, Dict]:
     """
     Pre-calculate Free Hit benefits for all unblocked GWs in the planning horizon.
@@ -746,6 +1116,7 @@ def calculate_free_hit_benefits_for_horizon(
                 points_multiplier_override=points_multiplier_override,
                 non_playing_players=non_playing_players,
                 forced_formation=forced_formation if gw == start_gw else None,
+                bench_fodder_df=bench_fodder_df,
             )
             if fh_result["total_points"] > 0:
                 logger.debug(

@@ -113,6 +113,7 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
         no_wildcard_gws=ctx.get("no_wildcard_gws"),
         no_bench_boost_gws=ctx.get("no_bench_boost_gws"),
         solver_threads=ctx.get("solver_threads"),
+        fodder_only_players=ctx.get("fodder_only_players"),
     )
     solver.load_predictions(ctx["predictions"])
     if len(solver.predictions) == 0:

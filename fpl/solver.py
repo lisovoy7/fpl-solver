@@ -68,6 +68,14 @@ DEFAULT_HIT_XP_THRESHOLD = float(os.environ.get("FPL_HIT_XP_THRESHOLD", 2.0))
 DEFAULT_ROUND_TRIP_PENALTY = float(os.environ.get("FPL_ROUND_TRIP_PENALTY", -2.5))
 DEFAULT_WASTED_5FT_PENALTY = float(os.environ.get("FPL_WASTED_5FT_PENALTY", -3.0))
 FREE_TRANSFER_BANKING_TIEBREAKER = 0.001
+# When user-forced starters leave too little budget for 4 regular-starter bench slots,
+# cheap 0-minute bench fodder is injected as `fodder_only_players`. Each fodder slot is
+# penalised by `MAIN_FODDER_PENALTY` per GW (stripped from reported points in
+# `extract_solution`), and regular bench players receive a tiny `+0.01 * xP` tiebreaker
+# so the solver uses the minimum number of fodder slots needed and fills all remaining
+# bench slots with real playing starters.
+MAIN_FODDER_PENALTY = 1.5
+MAIN_BENCH_XP_TIEBREAKER = 0.01
 CHIP_WINDOWS = {'first_half': (1, 19), 'second_half': (20, 38)}
 
 
@@ -115,6 +123,7 @@ class FPLSolver:
         no_wildcard_gws: Optional[List[int]] = None,
         no_bench_boost_gws: Optional[List[int]] = None,
         solver_threads: Optional[int] = None,
+        fodder_only_players: Optional[List[int]] = None,
     ):
         """
         Initialize the FPL solver.
@@ -215,6 +224,7 @@ class FPLSolver:
                 self.rolled_transfers[int(gw)] = max(self.rolled_transfers.get(int(gw), 0), int(c))
         self.wildcard_rate = wildcard_rate
         self.solver_threads = solver_threads
+        self.fodder_only_players = {int(p) for p in (fodder_only_players or [])}
         # Exact starter count(s) for the opening gameweek (t == 1) only, keyed by
         # position ("DEF" / "MID" / "FWD"). Unspecified positions keep standard FPL limits.
         self.forced_formation: Dict[str, int] = {
@@ -225,6 +235,8 @@ class FPLSolver:
         self._club_cache = None
         self._low_xp_starter_pairs = []
         self._wc_hit_offsets = {}
+        self._fodder_penalty_terms = []
+        self._fodder_bench_tiebreaker_terms = []
 
         self.players = None
         self.predictions = None
@@ -404,6 +416,10 @@ class FPLSolver:
             fallback_clubs = dict(zip(latest_values['element'], latest_values['team']))
             player_data['player_team_id'] = player_data['player_team_id'].fillna(
                 player_data['element'].map(fallback_clubs)
+            )
+        if self.player_clubs:
+            player_data['player_team_id'] = player_data['player_team_id'].fillna(
+                player_data['element'].map(self.player_clubs)
             )
 
         self.players = player_data.rename(columns={'player_team_id': 'team'})
@@ -718,11 +734,18 @@ class FPLSolver:
         expected_points = self.expected_points
         self._low_xp_starter_pairs = []
         self._wc_hit_offsets = {}
+        self._fodder_penalty_terms = []
+        self._fodder_bench_tiebreaker_terms = []
         self._round_trip_penalty_active = False
         self._wasted_5ft_penalty_active = False
         objective_terms = []
         players = self.players['element'].tolist()
         gameweeks = list(range(1, self.T + 1))
+        value_map = (
+            dict(zip(self.players['element'], self.players['value']))
+            if self.fodder_only_players
+            else {}
+        )
 
         lineup_weight = 1.0 - self.sub_probability
         bench_weight = (11.0 * self.sub_probability) / 4.0
@@ -774,6 +797,21 @@ class FPLSolver:
 
                 if is_triple_captain_gw:
                     objective_terms.append(lineup_weight * E_pt * self.variables['c'][(p, t)])
+
+            if self.fodder_only_players and not is_fh_gw:
+                for p in players:
+                    if p in self.fodder_only_players:
+                        pen = MAIN_FODDER_PENALTY + 0.001 * float(value_map.get(p, 40.0))
+                        objective_terms.append(-pen * self.variables['x'][(p, t)])
+                        self._fodder_penalty_terms.append((p, t, pen))
+                    elif self.sub_probability == 0 and (p, actual_gw) in expected_points:
+                        eff_pt = self._effective_xp(p, actual_gw)
+                        if eff_pt > 0:
+                            tb = MAIN_BENCH_XP_TIEBREAKER * eff_pt
+                            objective_terms.append(
+                                tb * (self.variables['x'][(p, t)] - self.variables['y'][(p, t)])
+                            )
+                            self._fodder_bench_tiebreaker_terms.append((p, t, tb))
 
             if 'bench_boost_points' in self.variables and t in self.variables['bench_boost_points']:
                 objective_terms.append(self.variables['bench_boost_points'][t])
@@ -1252,6 +1290,15 @@ class FPLSolver:
                     self.variables['c'][(p, t)] <= self.variables['y'][(p, t)],
                     f"Captain_Starter_{p}_{t}",
                 )
+
+            if self.fodder_only_players:
+                forced_starters = self._forced_starter_ids_for_gw(self.start_gw + t - 1)
+                for p in self.fodder_only_players:
+                    if (p, t) in self.variables['y'] and p not in forced_starters:
+                        self.prob += (
+                            self.variables['y'][(p, t)] == 0,
+                            f"Fodder_Bench_Only_{p}_{t}",
+                        )
 
         logger.debug("Lineup constraints added")
 
@@ -2296,6 +2343,20 @@ class FPLSolver:
             if getattr(self, '_wasted_5ft_penalty_active', False)
             else 0.0
         )
+        fodder_penalty_applied = sum(
+            pen
+            for p, t, pen in getattr(self, '_fodder_penalty_terms', [])
+            if (p, t) in self.variables.get('x', {}) and _on(self.variables['x'][(p, t)])
+        )
+        fodder_bench_tb_applied = sum(
+            -tb
+            for p, t, tb in getattr(self, '_fodder_bench_tiebreaker_terms', [])
+            if (
+                (p, t) in self.variables.get('x', {})
+                and _on(self.variables['x'][(p, t)])
+                and not _on(self.variables['y'][(p, t)])
+            )
+        )
 
         solution = {
             'objective_value': (
@@ -2306,6 +2367,8 @@ class FPLSolver:
                 + future_transfer_penalty_applied
                 + round_trip_penalty_applied
                 + wasted_5ft_penalty_applied
+                + fodder_penalty_applied
+                + fodder_bench_tb_applied
             ),
             'start_gw': self.start_gw,
             'squads': {},

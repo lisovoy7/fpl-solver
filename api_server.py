@@ -49,6 +49,7 @@ from fpl.solver import FPLSolver, FPL_TRANSFER_COST, TRANSFER_PENALTY_POINTS
 from fpl.free_hit import (
     CHIP_WINDOWS,
     generate_chip_scenarios, calculate_free_hit_benefits_for_horizon,
+    build_free_hit_bench_fodder_df, needs_main_pool_bench_fodder,
     triple_captain_candidate_gws, find_best_triple_captain_gw,
     bench_boost_candidate_gws, find_best_bench_boost_gw,
 )
@@ -1496,6 +1497,11 @@ def _format_solution(
             if fh.get("squad_details"):
                 fh_squad = fh["squad_details"]
 
+        if chip == "free_hit" and fh_squad is None:
+            raise ValueError(
+                f"Free Hit squad for GW{gw} failed to produce a valid 15-player squad"
+            )
+
         if fh_squad is not None:
             # The main MILP doesn't model Free Hit weeks: add_lineup_constraints()
             # skips lineup size / captaincy for them and every prediction is zeroed,
@@ -1526,6 +1532,10 @@ def _format_solution(
                 for p in fh_players
                 if p.get("is_starter")
             ]
+            if not starters:
+                raise ValueError(
+                    f"Free Hit squad for GW{gw} failed to produce a valid starting lineup"
+                )
             fh_bench_gk = [
                 p for p in fh_squad.get("GK", []) if not p.get("is_starter")
             ]
@@ -1951,20 +1961,6 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     predictions = _apply_points_multipliers(predictions, req.points_multiplier)
     predictions, _ = _zero_suspended_predictions(predictions, bootstrap, fixtures)
 
-    # Every owned player (and any player with explicit GW point overrides) must
-    # exist in gw_data so the solver has his price even if he has 0 minutes played.
-    gw_data, unknown_squad_players = proxy_predict.ensure_players_present(
-        gw_data,
-        list(dict.fromkeys(list(current_squad) + list(GW_POINT_OVERRIDES.keys()))),
-        bootstrap,
-    )
-    unknown_owned = [p for p in unknown_squad_players if p in set(current_squad)]
-    if unknown_owned:
-        raise ValueError(
-            "FPL has no player data for squad member(s) "
-            f"{unknown_owned} — cannot build a plan around them"
-        )
-
     # Parameters from app_config, not from this file — fpl-lad's player_eligibility view
     # reads the same row so Alfie's prediction rankings and this candidate pool always
     # mean the same thing by "worth considering". See _eligibility_config.
@@ -1985,6 +1981,20 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         + [e.player for e in req.forced_vice_captain]
         + list(GW_POINT_OVERRIDES.keys())
     ))
+
+    # Every owned player and any explicitly included/forced player must exist in
+    # gw_data so the solver has his price and club even if he has 0 minutes played.
+    gw_data, unknown_squad_players = proxy_predict.ensure_players_present(
+        gw_data,
+        list(dict.fromkeys(list(current_squad) + explicit_include)),
+        bootstrap,
+    )
+    unknown_owned = [p for p in unknown_squad_players if p in set(current_squad)]
+    if unknown_owned:
+        raise ValueError(
+            "FPL has no player data for squad member(s) "
+            f"{unknown_owned} — cannot build a plan around them"
+        )
     must_include = list(dict.fromkeys(
         list(current_squad)
         + explicit_include
@@ -2128,6 +2138,10 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     forced_vice_captain_tuples = [(e.player, list(e.gameweeks)) for e in req.forced_vice_captain if e.gameweeks] or None
     forced_formation_dict = req.forced_formation.to_position_dict() if req.forced_formation else None
     fh_watchlist = [p for p in watchlist if p not in set(banned_owned) and p not in set(ineligible_owned)]
+    bench_fodder_df = build_free_hit_bench_fodder_df(
+        bootstrap,
+        excluded_players=list(pool_exclude) + list(banned_owned),
+    )
     fh_benefits: dict = {}
     if any(s["free_hit_gws"] for s in chip_scenarios):
         fh_benefits = calculate_free_hit_benefits_for_horizon(
@@ -2142,7 +2156,34 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             non_playing_players=non_playing_tuples,
             forced_formation=forced_formation_dict,
             blocked_gws=req.no_free_hit_gws,
+            bench_fodder_df=bench_fodder_df,
         )
+        # Drop any scenario whose Free Hit sub-problem is infeasible (even after the
+        # bench-fodder fallback). The main MILP zeroes Free Hit gameweeks and skips
+        # their lineup constraints, so keeping an infeasible FH scenario would let the
+        # main MILP return a "solved" plan with 0 points, 0 starters, and all 15 regular
+        # squad players dumped on the bench in the Free Hit week.
+        def _fh_scenario_feasible(s: dict) -> bool:
+            return all(
+                fh_benefits.get(g, {}).get("status") == "Optimal"
+                and bool(fh_benefits.get(g, {}).get("squad_details"))
+                for g in s["free_hit_gws"]
+            )
+
+        infeasible_fh_gws = sorted({
+            g
+            for s in chip_scenarios
+            for g in s["free_hit_gws"]
+            if fh_benefits.get(g, {}).get("status") != "Optimal"
+            or not fh_benefits.get(g, {}).get("squad_details")
+        })
+        chip_scenarios = [s for s in chip_scenarios if _fh_scenario_feasible(s)]
+        if not chip_scenarios:
+            gw_list_str = ", ".join(f"GW{g}" for g in infeasible_fh_gws) or "the requested gameweek"
+            raise ValueError(
+                f"No feasible Free Hit squad found for {gw_list_str} within budget "
+                f"£{total_budget / 10:.1f}m and the requested player/club/formation constraints"
+            )
 
     policy = _solver_policy()
     rate = policy["wildcard_rate"]
@@ -2236,11 +2277,77 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         "wildcard_rate": rate,
     }
 
+    has_any_forced_picks = any((
+        forced_lineup_tuples,
+        forced_bench_tuples,
+        forced_squad_tuples,
+        forced_captain_tuples,
+        forced_vice_captain_tuples,
+    ))
+
+    def _enable_main_pool_bench_fodder() -> bool:
+        if solver_ctx.get("fodder_only_players") or bench_fodder_df is None or bench_fodder_df.empty:
+            return False
+        current_wl_set = set(solver_ctx["watchlist"])
+        fodder_ids = [
+            int(pid)
+            for pid in bench_fodder_df["element"].tolist()
+            if int(pid) not in current_wl_set
+        ]
+        if not fodder_ids:
+            return False
+        new_gw_data, _ = proxy_predict.ensure_players_present(
+            solver_ctx["gw_data"],
+            fodder_ids,
+            bootstrap,
+        )
+        solver_ctx["gw_data"] = new_gw_data
+        solver_ctx["watchlist"] = list(dict.fromkeys(list(solver_ctx["watchlist"]) + fodder_ids))
+        solver_ctx["fodder_only_players"] = fodder_ids
+        logger.info(
+            "Enabled main-pool bench-fodder fallback with %d cheap players for team %d",
+            len(fodder_ids), req.team_id,
+        )
+        return True
+
+    if has_any_forced_picks and needs_main_pool_bench_fodder(
+        start_gw=current_gw,
+        planning_horizon=horizon,
+        budget=total_budget,
+        watchlist_players=watchlist,
+        bootstrap=bootstrap,
+        current_squad=current_squad,
+        selling_discounts=selling_discounts,
+        bank=bank,
+        forced_lineup_players=forced_lineup_tuples,
+        forced_bench_players=forced_bench_tuples,
+        forced_squad_players=forced_squad_tuples,
+        forced_captain_players=forced_captain_tuples,
+        forced_vice_captain_players=forced_vice_captain_tuples,
+        force_free_hit_gw=req.force_free_hit_gw,
+    ):
+        _enable_main_pool_bench_fodder()
+
     on_progress("scenarios", 0, len(chip_scenarios))
     raw_results = solve_scenarios(
         chip_scenarios, solver_ctx,
         on_progress=lambda done, total: on_progress("scenarios", done, total),
     )
+    if (
+        has_any_forced_picks
+        and not solver_ctx.get("fodder_only_players")
+        and not any(r.get("status") == "solved" for r in raw_results)
+        and _enable_main_pool_bench_fodder()
+    ):
+        logger.warning(
+            "All %d scenario(s) infeasible with regular watchlist on forced-pick run; "
+            "retrying once with bench-fodder fallback",
+            len(chip_scenarios),
+        )
+        raw_results = solve_scenarios(
+            chip_scenarios, solver_ctx,
+            on_progress=lambda done, total: on_progress("scenarios", done, total),
+        )
 
     def _as_result(raw: dict) -> dict:
         scenario = raw["scenario"]

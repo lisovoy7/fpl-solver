@@ -403,6 +403,7 @@ def _build_branch_warm_starts(
         or solver.forced_vice_captain_players
         or solver.banned_players
         or solver.rolled_transfers
+        or getattr(solver, "fodder_only_players", None)
         or solver.sub_probability > 0.0
     ):
         return {}
@@ -845,6 +846,8 @@ def solve_fpl_highs_exact(
     ):
         for pid, _ in (entries or []):
             must_keep.add(int(pid))
+    for pid in (getattr(solver, "fodder_only_players", None) or ()):
+        must_keep.add(int(pid))
 
     x_vars = solver.variables["x"]
     name_to_idx = {v.name: i for i, v in enumerate(lp_vars)}
