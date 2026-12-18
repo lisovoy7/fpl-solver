@@ -846,13 +846,11 @@ class FPLSolver:
                     self.future_gw_transfer_penalty * self.variables['first_gw_penalty_transfers'][t]
                 )
 
-            if self.wildcard_rate > 0 and actual_gw != self.force_wildcard_gw:
-                is_cutoff_gw = actual_gw in (CHIP_WINDOWS['first_half'][1], CHIP_WINDOWS['second_half'][1])
-                wc_early_penalty = 0.0 if is_cutoff_gw else ((15.0, 9.5, 5.5, 2.5, 1.0)[t - 1] if t <= 5 else 0.0)
-                if wc_early_penalty > 0:
-                    objective_terms.append(
-                        -wc_early_penalty * self.variables['wildcard'][t]
-                    )
+            wc_early_penalty = self._wildcard_early_penalty(t)
+            if wc_early_penalty > 0:
+                objective_terms.append(
+                    -wc_early_penalty * self.variables['wildcard'][t]
+                )
 
         if self.round_trip_penalty != 0.0 and 'round_trip_excess' in self.variables:
             self._round_trip_penalty_active = True
@@ -873,6 +871,33 @@ class FPLSolver:
 
         self.prob += pulp.lpSum(objective_terms), "Total_Expected_Points"
         logger.debug("Objective function created")
+
+    def _wildcard_early_penalty(self, t: int) -> float:
+        """Early-wildcard option-value penalty for internal gameweek `t` (1-indexed).
+
+        Caps the near-term tapered schedule `(15.0, 9.5, 5.5, 2.5, 1.0)` by how many
+        gameweeks remain before THIS half's wildcard expires (`GW19` or `GW38`), so
+        late-half wildcards aren't hit with an early-season bar (e.g. -9.5 in GW17 or
+        -15.0 in GW18 right before GW19 expiry) while staying identical earlier in the half.
+        """
+        actual_gw = self.start_gw + t - 1
+        if self.wildcard_rate <= 0 or actual_gw == self.force_wildcard_gw:
+            return 0.0
+        early_from_now = (15.0, 9.5, 5.5, 2.5, 1.0)[t - 1] if t <= 5 else 0.0
+        if early_from_now <= 0.0:
+            return 0.0
+        deadline_gw = (
+            CHIP_WINDOWS['first_half'][1]
+            if actual_gw <= CHIP_WINDOWS['first_half'][1]
+            else CHIP_WINDOWS['second_half'][1]
+        )
+        gws_before_expiry = max(0, deadline_gw - actual_gw)
+        expiry_cap = (
+            (0.0, 1.0, 2.5, 5.5, 9.5, 15.0)[gws_before_expiry]
+            if gws_before_expiry <= 5
+            else 15.0
+        )
+        return min(early_from_now, expiry_cap)
 
     def add_squad_flow_constraints(self) -> None:
         """Add constraints for squad ownership flow and transfers."""
@@ -2336,12 +2361,9 @@ class FPLSolver:
         logger.debug("Extracting solution")
 
         wc_penalty_applied = 0.0
-        if self.wildcard_rate > 0:
-            for t in range(1, self.T + 1):
-                actual_gw = self.start_gw + t - 1
-                if _on(self.variables['wildcard'][t]) and actual_gw != self.force_wildcard_gw:
-                    is_cutoff_gw = actual_gw in (CHIP_WINDOWS['first_half'][1], CHIP_WINDOWS['second_half'][1])
-                    wc_penalty_applied += 0.0 if is_cutoff_gw else ((15.0, 9.5, 5.5, 2.5, 1.0)[t - 1] if t <= 5 else 0.0)
+        for t in range(1, self.T + 1):
+            if _on(self.variables['wildcard'][t]):
+                wc_penalty_applied += self._wildcard_early_penalty(t)
 
         wc_hit_offset_applied = sum(
             -offset
