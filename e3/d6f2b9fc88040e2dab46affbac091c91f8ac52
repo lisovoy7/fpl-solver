@@ -1,0 +1,28 @@
+tests/test_lineup_template_tiebreaker.py
+  s_38c648d3f05dff::t_7f20a8b732c493 169-170
+  s_38c648d3f05dff::t_fcf28c8c653076 1-168,171-263,265-420
+  s_38c648d3f05dff::t_3f11eae893a792 264
+api_server.py
+  s_38c648d3f05dff::t_e61b2508a75826 49-54
+  s_38c648d3f05dff::t_2bde7bcd7777b9 2626-2665,2669
+  s_38c648d3f05dff::t_50e28224e83537 370
+fpl/lineup_tiebreaker.py
+  s_38c648d3f05dff::t_4ca8ad21660cc6 336-338
+  s_38c648d3f05dff::t_912a4e8ebf2d37 1-335,339-518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "e3d6f2b9fc88040e2dab46affbac091c91f8ac52",
+  "prompts": {},
+  "sessions": {
+    "s_38c648d3f05dff": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "815530a0-eb4c-4d99-8302-b41b4967deea",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
