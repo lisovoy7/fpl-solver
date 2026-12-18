@@ -526,6 +526,7 @@ def main() -> None:
     gw_data, unknown_squad_players = proxy_predict.ensure_players_present(
         gw_data, current_squad, bootstrap
     )
+    gw_data = api.apply_live_prices(gw_data, bootstrap)
     if unknown_squad_players:
         raise ValueError(
             f"FPL has no player data for squad member(s) {unknown_squad_players} "

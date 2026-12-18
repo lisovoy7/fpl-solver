@@ -488,6 +488,44 @@ def player_club_map(bootstrap_data: Dict) -> Dict[int, int]:
     }
 
 
+def apply_live_prices(gw_data: pd.DataFrame, bootstrap_data: Dict) -> pd.DataFrame:
+    """Overlay today's live FPL market prices (`now_cost`) onto `gw_data["value"]`.
+
+    `player_gw_history.value` holds what a player cost during the last completed
+    gameweek, which goes stale as soon as FPL runs a mid-week price rise or fall
+    before the next deadline. Meanwhile `_resolve_money` computes selling discounts
+    against today's `bootstrap.elements[].now_cost` and `_format_solution` displays
+    today's `now_cost`. Returning a copy with live prices keeps watchlist, Free Hit,
+    and MILP cash-flow math aligned to today's prices without mutating the cached
+    `gw_data` DataFrame across overnight price changes.
+    """
+    if gw_data is None or gw_data.empty or "element" not in gw_data.columns:
+        return gw_data
+
+    live_prices: Dict[int, int] = {}
+    for e in bootstrap_data.get("elements", []):
+        pid = e.get("id")
+        cost = e.get("now_cost")
+        if pid is not None and cost is not None:
+            cost_int = int(cost)
+            if cost_int > 0:
+                live_prices[int(pid)] = cost_int
+
+    if not live_prices:
+        return gw_data
+
+    updated = gw_data.copy()
+    mapped = updated["element"].map(live_prices)
+    if "value" in updated.columns:
+        merged = mapped.fillna(updated["value"])
+    else:
+        merged = mapped
+    if merged.notna().all():
+        merged = merged.round().astype(int)
+    updated["value"] = merged
+    return updated
+
+
 def club_gameweek_map(fixtures: pd.DataFrame) -> Dict[int, set]:
     """{club_id: set of gameweeks that club has a fixture in}.
 

@@ -1988,6 +1988,11 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         list(dict.fromkeys(list(current_squad) + explicit_include)),
         bootstrap,
     )
+    # Refresh gw_data["value"] with today's live bootstrap prices so watchlist,
+    # Free Hit, and MILP cash-flow constraints all use the exact same live market
+    # prices as `_resolve_money` and `_format_solution` (instead of stale last-GW
+    # history prices after mid-week price rises/falls).
+    gw_data = api.apply_live_prices(gw_data, bootstrap)
     unknown_owned = [p for p in unknown_squad_players if p in set(current_squad)]
     if unknown_owned:
         raise ValueError(
