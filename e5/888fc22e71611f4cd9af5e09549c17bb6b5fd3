@@ -1,0 +1,46 @@
+tests/test_top3_alternatives.py
+  s_85a0ed2397a70b::t_e349d5db0e7e73 291-326,334
+  s_85a0ed2397a70b::t_7d047efd82601d 24
+  s_85a0ed2397a70b::t_7889fc57edf011 118,147
+  s_85a0ed2397a70b::t_5113b24e341aec 1-23,25-117,119-142,144-145,148-283,285-290,327-333,335
+  s_85a0ed2397a70b::t_e7041684c2b6a4 284
+  s_85a0ed2397a70b::t_f177447fb0c7f4 143,146
+fpl/solver.py
+  s_85a0ed2397a70b::t_dda611ebc1c676 1355,1384-1393
+  s_85a0ed2397a70b::t_55c2600812ad46 2709
+  s_85a0ed2397a70b::t_f6da1570c858ef 628-634
+  s_85a0ed2397a70b::t_2df7f49c515bd8 128
+  s_85a0ed2397a70b::t_b077b7b47e1189 105
+  s_85a0ed2397a70b::t_1927f44240e79d 231
+  s_85a0ed2397a70b::t_47f50fa711c63e 188
+  s_85a0ed2397a70b::t_90cd719331e2ee 925-934
+  s_85a0ed2397a70b::t_41729c9e607769 1940-1944
+  s_85a0ed2397a70b::t_5651efb5357ce8 1394-1395
+fpl/scenario_runner.py
+  s_85a0ed2397a70b::t_d6e4a27a0d7f33 92
+  s_85a0ed2397a70b::t_d6cc47d4f143f5 131,135-136
+  s_85a0ed2397a70b::t_dda6ccee701bed 118
+api_server.py
+  s_85a0ed2397a70b::t_3bbddcc0f3ae44 2663-2721,2723-2820
+  s_85a0ed2397a70b::t_3b9c26227ac957 2722
+fpl/highs_fast.py
+  s_85a0ed2397a70b::t_14cfda453c7e4c 567-568,614-615
+  s_85a0ed2397a70b::t_52016618a99241 591-592,594-595
+  s_85a0ed2397a70b::t_4f7a52db4d62f0 422-432
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "e5888fc22e71611f4cd9af5e09549c17bb6b5fd3",
+  "prompts": {},
+  "sessions": {
+    "s_85a0ed2397a70b": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "f2b90aff-7715-4882-a7a7-5a7119900f4a",
+        "model": "gemini-4-argon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
