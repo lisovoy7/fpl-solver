@@ -46,6 +46,12 @@ _CRON_SECRET = os.environ.get("CRON_SECRET", "")
 from fpl import api, config as cfg, proxy_predict
 from fpl.predict import generate_predictions
 from fpl.solver import FPLSolver, FPL_TRANSFER_COST, TRANSFER_PENALTY_POINTS
+from fpl.lineup_tiebreaker import (
+    DEFAULT_LINEUP_TEMPLATE_BONUS,
+    apply_template_tiebreaker_to_free_hit,
+    apply_template_tiebreaker_to_solution,
+    build_template_bonus_map,
+)
 from fpl.free_hit import (
     CHIP_WINDOWS,
     generate_chip_scenarios, calculate_free_hit_benefits_for_horizon,
@@ -361,6 +367,7 @@ SOLVER_POLICY_DEFAULTS = {
     "round_trip_penalty": -2.5,
     "wasted_5ft_penalty": -3.0,
     "hit_xp_threshold": 2.0,
+    "lineup_template_bonus": DEFAULT_LINEUP_TEMPLATE_BONUS,
 }
 _POLICY_CACHE: dict[str, Any] = {"value": None, "fetched_at": 0.0}
 POLICY_MAX_AGE_SECONDS = 300
@@ -2616,10 +2623,50 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     # (~0.2s, no solve) for the fields _format_solution reads.
     best_solver = build_solver(best_result["scenario"], solver_ctx)
 
+    # Apply the invisible bench-vs-lineup template tie-breaker ONLY to the winning
+    # plan so transfers, chips, and scenario selection remain 100% pure xP while
+    # close starting-XI vs bench calls favour higher-ownership / higher-price players.
+    fh_benefits_final = fh_benefits
+    lineup_template_bonus = float(
+        policy.get("lineup_template_bonus", DEFAULT_LINEUP_TEMPLATE_BONUS)
+    )
+    if lineup_template_bonus > 0.0:
+        template_bonus = build_template_bonus_map(
+            bootstrap, max_bonus=lineup_template_bonus
+        )
+        if template_bonus:
+            best_total += apply_template_tiebreaker_to_solution(
+                best_result["solution"],
+                best_solver,
+                template_bonus,
+                max_bonus=lineup_template_bonus,
+            )
+            if fh_benefits and best_result.get("free_hit_gws"):
+                fh_benefits_final = dict(fh_benefits)
+                for fh_gw in best_result["free_hit_gws"]:
+                    if fh_gw not in fh_benefits_final:
+                        continue
+                    updated_fh, fh_delta = apply_template_tiebreaker_to_free_hit(
+                        fh_benefits_final[fh_gw],
+                        gw=fh_gw,
+                        start_gw=current_gw,
+                        template_bonus=template_bonus,
+                        forced_lineup_players=forced_lineup_tuples,
+                        forced_bench_players=forced_bench_tuples,
+                        forced_captain_players=forced_captain_tuples,
+                        forced_vice_captain_players=forced_vice_captain_tuples,
+                        non_playing_players=non_playing_tuples,
+                        forced_formation=forced_formation_dict,
+                        hit_xp_threshold=solver_ctx["hit_xp_threshold"],
+                        max_bonus=lineup_template_bonus,
+                    )
+                    fh_benefits_final[fh_gw] = updated_fh
+                    best_total += fh_delta
+
     result = _format_solution(
         best_result["solution"], best_solver,
         best_solver.players, current_gw, best_total,
-        best_result["scenario_name"], fh_benefits, bootstrap,
+        best_result["scenario_name"], fh_benefits_final, bootstrap,
     )
     result["elapsed_seconds"] = round(time.time() - start_time, 1)
     result["scenarios_evaluated"] = len(chip_scenarios)
