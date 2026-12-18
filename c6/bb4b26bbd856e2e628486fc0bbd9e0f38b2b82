@@ -1,0 +1,27 @@
+tests/test_team_share_predictions.py
+  s_83881a5dbd182c::t_1231c2d6efe013 1-209
+api_server.py
+  s_83881a5dbd182c::t_720b4f14df89b9 2801,2815-2854,2862,2872-2873,2879-2880
+  s_83881a5dbd182c::t_51f0b80e233209 96,100-104,107-111
+  s_83881a5dbd182c::t_32be158654c07f 47
+fpl/predict.py
+  s_83881a5dbd182c::t_68b0a30aacda66 1094-1563,1574,1606-1654
+  s_83881a5dbd182c::t_158853a46466f7 9-10,17-63
+  s_83881a5dbd182c::t_109af547f50b0d 64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "c6bb4b26bbd856e2e628486fc0bbd9e0f38b2b82",
+  "prompts": {},
+  "sessions": {
+    "s_83881a5dbd182c": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "371e6b03-f3c3-4edb-8c57-d64948e296ad",
+        "model": "gemini-4-argon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
