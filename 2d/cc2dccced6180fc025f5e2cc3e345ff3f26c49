@@ -1,0 +1,25 @@
+tests/test_wildcard_early_penalty.py
+  s_1ef7153b739e8b::t_9452bb8a49d2c0 1-141,143,145-147,157-161,163-168
+  s_1ef7153b739e8b::t_e01d8ca8120a76 142,144
+  s_1ef7153b739e8b::t_94c5061229fc12 148-156,162,169
+fpl/solver.py
+  s_1ef7153b739e8b::t_40e15120626156 875-901
+  s_1ef7153b739e8b::t_e67b64028fa895 2364-2366
+  s_1ef7153b739e8b::t_93278961074465 849-853
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "2dcc2dccced6180fc025f5e2cc3e345ff3f26c49",
+  "prompts": {},
+  "sessions": {
+    "s_1ef7153b739e8b": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "4479f671-7070-4340-a122-4b8b60ffb47a",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
