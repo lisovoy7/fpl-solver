@@ -419,6 +419,17 @@ def _build_branch_warm_starts(
     opening_bank = solver.opening_bank()
     horizon_t = solver.T
     gameweeks = list(range(1, horizon_t + 1))
+    banned_squad_pairs: Set[Tuple[int, int]] = {
+        (int(pid), int(gw) - solver.start_gw + 1)
+        for pid, gws in (getattr(solver, "banned_squad_players", None) or [])
+        for gw in (gws or [])
+    }
+    if any(
+        (int(p), t) in banned_squad_pairs
+        for p in solver.initial_squad
+        for t in gameweeks
+    ):
+        return {}
     fh_internal = {
         gw - solver.start_gw + 1
         for gw in solver.free_hit_gws
@@ -553,6 +564,8 @@ def _build_branch_warm_starts(
                         for p_in in players_by_pos[pos]:
                             if p_in in squad_set or p_in in ever_moved:
                                 continue
+                            if any((p_in, m) in banned_squad_pairs for m in range(t, horizon_t + 1)):
+                                continue
                             if buy_price[p_in] > cash_avail + 1e-9:
                                 continue
                             cl_in = club_map.get(p_in)
@@ -575,10 +588,11 @@ def _build_branch_warm_starts(
                 squad = wc_squad
                 bank = wc_bank
             else:
-                max_moves = 0 if t in no_tr_internal else avail_ft
+                min_gw1_req = int(getattr(solver, "min_transfers_gw1", 0) or 0) if t == 1 else 0
+                max_moves = 0 if t in no_tr_internal else max(avail_ft, min_gw1_req)
                 moves_done = 0
-                for _ in range(min(2, max_moves)):
-                    best_gain = 1.1 if t == 1 else 0.3
+                for move_idx in range(min(max(2, min_gw1_req), max_moves)):
+                    best_gain = -1e9 if (t == 1 and move_idx < min_gw1_req) else (1.1 if t == 1 else 0.3)
                     best_swap = None
                     clubs_held = {}
                     for q in squad:
@@ -596,6 +610,8 @@ def _build_branch_warm_starts(
                         out_sc = sum(xp[(p_out, m)] for m in rem_w)
                         for p_in in players_by_pos[pos]:
                             if p_in in squad_set or p_in in ever_moved:
+                                continue
+                            if any((p_in, m) in banned_squad_pairs for m in range(t, horizon_t + 1)):
                                 continue
                             if buy_price[p_in] > cash_avail + 1e-9:
                                 continue
