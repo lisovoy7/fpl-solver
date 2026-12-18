@@ -89,6 +89,7 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
         forced_vice_captain_players=ctx.get("forced_vice_captain"),
         non_playing_players=ctx["non_playing"],
         banned_players=ctx.get("banned_players"),
+        banned_squad_players=scenario.get("banned_squad_players") or ctx.get("banned_squad"),
         first_gw_transfer_penalty=ctx["first_gw_penalty"],
         future_gw_transfer_penalty=ctx.get("future_gw_penalty", 0.0),
         round_trip_penalty=ctx.get("round_trip_penalty", -2.5),
@@ -114,6 +115,7 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
         no_bench_boost_gws=ctx.get("no_bench_boost_gws"),
         solver_threads=ctx.get("solver_threads"),
         fodder_only_players=ctx.get("fodder_only_players"),
+        min_transfers_gw1=int(scenario.get("min_transfers_gw1", 0) or 0),
     )
     solver.load_predictions(ctx["predictions"])
     if len(solver.predictions) == 0:
@@ -126,11 +128,12 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
     # the solver just plays it again. Everything else about the twin is identical, so
     # the difference between the two objectives is the wildcard's whole contribution.
     halves = scenario.get("wildcard_halves")
+    bb_halves = scenario.get("bench_boost_halves")
     solver.set_chip_state(
         wildcard_first_half=halves[0] if halves else ctx["wildcard_first_half"],
         wildcard_second_half=halves[1] if halves else ctx["wildcard_second_half"],
-        bench_boost_first_half=ctx.get("bench_boost_first_half", 1),
-        bench_boost_second_half=ctx.get("bench_boost_second_half", 1),
+        bench_boost_first_half=bb_halves[0] if bb_halves else ctx.get("bench_boost_first_half", 1),
+        bench_boost_second_half=bb_halves[1] if bb_halves else ctx.get("bench_boost_second_half", 1),
     )
     return solver
 

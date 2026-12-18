@@ -2621,6 +2621,164 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         best_solver.players, current_gw, best_total,
         best_result["scenario_name"], fh_benefits, bootstrap,
     )
+
+    alternatives: List[dict] = []
+    gw0 = (result.get("gameweeks") or [None])[0]
+    if horizon > 1 and gw0 and gw0.get("chip") != "free_hit":
+        blocked_gws = [current_gw + offset for offset in range(min(3, horizon))]
+        blocked_gw_set = set(blocked_gws)
+        user_forced_ids: set[int] = set()
+        for entries in (
+            req.forced_lineup,
+            req.forced_bench,
+            req.forced_squad,
+            req.forced_captain,
+            req.forced_vice_captain,
+        ):
+            for entry in (entries or []):
+                if any(int(g) in blocked_gw_set for g in (entry.gameweeks or [])):
+                    user_forced_ids.add(int(entry.player))
+
+        def _ordered_eligible_buys(gw_entry: dict, extra_exclude: set[int] = frozenset()) -> List[int]:
+            st_xp = {int(s["id"]): float(s.get("expected_points", 0.0)) for s in (gw_entry.get("starters") or [])}
+            b_xp = {int(b["id"]): float(b.get("expected_points", 0.0)) for b in (gw_entry.get("bench") or [])}
+            cands = [
+                p for p in (gw_entry.get("transfers_in") or [])
+                if int(p["id"]) not in user_forced_ids and int(p["id"]) not in extra_exclude
+            ]
+            cands.sort(
+                key=lambda p: (
+                    1 if int(p["id"]) in st_xp else 0,
+                    st_xp.get(int(p["id"]), b_xp.get(int(p["id"]), 0.0)),
+                ),
+                reverse=True,
+            )
+            return [int(p["id"]) for p in cands]
+
+        bought_ids = _ordered_eligible_buys(gw0)
+        k_subs = len(bought_ids)
+        if k_subs >= 1:
+            fh_gws_pinned = [int(g["gw"]) for g in result["gameweeks"] if g.get("chip") == "free_hit"]
+            bb_gw_pinned = next((int(g["gw"]) for g in result["gameweeks"] if g.get("chip") == "bench_boost"), -1)
+            tc_gw_pinned = next((int(g["gw"]) for g in result["gameweeks"] if g.get("chip") == "triple_captain"), -1)
+            wc_gws_pinned = [int(g["gw"]) for g in result["gameweeks"] if g.get("chip") == "wildcard"]
+            wc_first_pinned = next((g for g in wc_gws_pinned if g <= CHIP_WINDOWS["first_half"][1]), None)
+            wc_second_pinned = next((g for g in wc_gws_pinned if g >= CHIP_WINDOWS["second_half"][0]), None)
+            wc_halves_pinned = (
+                0 if wc_first_pinned is not None else 1,
+                0 if wc_second_pinned is not None else 1,
+            )
+            force_wc_pinned = wc_gws_pinned[0] if wc_gws_pinned else None
+
+            def _make_alt_scenario(label: str, blocked_pids: List[int]) -> dict:
+                return {
+                    "name": label,
+                    "free_hit_gws": list(fh_gws_pinned),
+                    "bench_boost_gw": bb_gw_pinned,
+                    "triple_captain_gw": tc_gw_pinned,
+                    "force_wildcard_gw": force_wc_pinned,
+                    "wildcard_halves": wc_halves_pinned,
+                    "bench_boost_halves": (1, 1),
+                    "banned_squad_players": [(int(pid), list(blocked_gws)) for pid in blocked_pids],
+                    "min_transfers_gw1": 1,
+                }
+
+            def _format_alt(raw_alt: dict, blocked_pids: List[int]) -> Optional[dict]:
+                if raw_alt.get("status") != "solved":
+                    return None
+                scen = raw_alt["scenario"]
+                fh_tot = sum(fh_benefits.get(gw, {}).get("total_points", 0) for gw in scen["free_hit_gws"])
+                alt_solver = build_solver(scen, solver_ctx)
+                if alt_solver is None:
+                    return None
+                fmt = _format_solution(
+                    raw_alt["solution"],
+                    alt_solver,
+                    alt_solver.players,
+                    current_gw,
+                    raw_alt["base_points"] + fh_tot,
+                    result["scenario"],
+                    fh_benefits,
+                    bootstrap,
+                )
+                fmt["blocked_players"] = [_player_info(bootstrap, int(pid)) for pid in blocked_pids]
+                fmt["blocked_gws"] = list(blocked_gws)
+                return fmt
+
+            alt_t0 = time.time()
+            if k_subs == 1:
+                p1 = bought_ids[0]
+                raw_opt2 = solve_scenarios([_make_alt_scenario("Option 2", [p1])], solver_ctx)[0]
+                opt2 = _format_alt(raw_opt2, [p1])
+                if opt2 is not None:
+                    alternatives.append(opt2)
+                    opt2_buys = _ordered_eligible_buys(opt2["gameweeks"][0], extra_exclude={p1})
+                    if opt2_buys:
+                        p2_from_opt2 = opt2_buys[0]
+                        raw_opt3 = solve_scenarios(
+                            [_make_alt_scenario("Option 3", [p1, p2_from_opt2])],
+                            solver_ctx,
+                        )[0]
+                        opt3 = _format_alt(raw_opt3, [p1, p2_from_opt2])
+                        if opt3 is not None:
+                            alternatives.append(opt3)
+            else:
+                if k_subs == 2:
+                    blocks_opt2 = [bought_ids[0]]
+                    blocks_opt3 = [bought_ids[1]]
+                elif k_subs == 3:
+                    blocks_opt2 = [bought_ids[0], bought_ids[1]]
+                    blocks_opt3 = [bought_ids[1], bought_ids[2]]
+                else:
+                    blocks_opt2 = bought_ids[:3]
+                    blocks_opt3 = bought_ids[3:6] if k_subs >= 6 else bought_ids[-3:]
+
+                raw_pair = solve_scenarios(
+                    [
+                        _make_alt_scenario("Option 2", blocks_opt2),
+                        _make_alt_scenario("Option 3", blocks_opt3),
+                    ],
+                    solver_ctx,
+                )
+                opt2 = _format_alt(raw_pair[0], blocks_opt2)
+                opt3 = _format_alt(raw_pair[1], blocks_opt3)
+                if opt2 is not None:
+                    alternatives.append(opt2)
+                if opt3 is not None:
+                    opt2_in_set = (
+                        {int(p["id"]) for p in (opt2["gameweeks"][0].get("transfers_in") or [])}
+                        if opt2 is not None
+                        else None
+                    )
+                    opt3_in_set = {int(p["id"]) for p in (opt3["gameweeks"][0].get("transfers_in") or [])}
+                    if opt2_in_set is not None and opt3_in_set == opt2_in_set:
+                        extra_cands = (
+                            _ordered_eligible_buys(opt2["gameweeks"][0], extra_exclude=set(blocks_opt3))
+                            if opt2 is not None
+                            else []
+                        )
+                        if extra_cands:
+                            blocks_opt3_retry = list(dict.fromkeys(blocks_opt3 + [extra_cands[0]]))
+                            raw_opt3_retry = solve_scenarios(
+                                [_make_alt_scenario("Option 3", blocks_opt3_retry)],
+                                solver_ctx,
+                            )[0]
+                            opt3_retry = _format_alt(raw_opt3_retry, blocks_opt3_retry)
+                            if opt3_retry is not None:
+                                opt3_retry_in = {
+                                    int(p["id"]) for p in (opt3_retry["gameweeks"][0].get("transfers_in") or [])
+                                }
+                                if opt3_retry_in != opt2_in_set:
+                                    alternatives.append(opt3_retry)
+                    else:
+                        alternatives.append(opt3)
+
+            logger.info(
+                "Solved %d next-GW alternative(s) (k_subs=%d) in %.2fs",
+                len(alternatives), k_subs, time.time() - alt_t0,
+            )
+
+    result["alternatives"] = alternatives
     result["elapsed_seconds"] = round(time.time() - start_time, 1)
     result["scenarios_evaluated"] = len(chip_scenarios)
     return result

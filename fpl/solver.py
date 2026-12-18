@@ -102,6 +102,7 @@ class FPLSolver:
         forced_vice_captain_players: Optional[List[tuple]] = None,
         non_playing_players: Optional[List[tuple]] = None,
         banned_players: Optional[List[int]] = None,
+        banned_squad_players: Optional[List[tuple]] = None,
         free_hit_gws: Optional[List[int]] = None,
         first_gw_transfer_penalty: Optional[float] = None,
         future_gw_transfer_penalty: Optional[float] = None,
@@ -124,6 +125,7 @@ class FPLSolver:
         no_bench_boost_gws: Optional[List[int]] = None,
         solver_threads: Optional[int] = None,
         fodder_only_players: Optional[List[int]] = None,
+        min_transfers_gw1: int = 0,
     ):
         """
         Initialize the FPL solver.
@@ -183,6 +185,7 @@ class FPLSolver:
         self.forced_vice_captain_players = forced_vice_captain_players or []
         self.non_playing_players = non_playing_players or []
         self.banned_players = banned_players or []
+        self.banned_squad_players = banned_squad_players or []
         self.free_hit_gws = free_hit_gws or []
         self.first_gw_transfer_penalty = first_gw_transfer_penalty if first_gw_transfer_penalty is not None else -1
         self.future_gw_transfer_penalty = (
@@ -225,6 +228,7 @@ class FPLSolver:
         self.wildcard_rate = wildcard_rate
         self.solver_threads = solver_threads
         self.fodder_only_players = {int(p) for p in (fodder_only_players or [])}
+        self.min_transfers_gw1 = int(min_transfers_gw1 or 0)
         # Exact starter count(s) for the opening gameweek (t == 1) only, keyed by
         # position ("DEF" / "MID" / "FWD"). Unspecified positions keep standard FPL limits.
         self.forced_formation: Dict[str, int] = {
@@ -621,6 +625,13 @@ class FPLSolver:
                 forced.add(pid)
         return forced
 
+    def _banned_squad_ids_for_gw(self, actual_gw: int) -> set:
+        banned = set()
+        for pid, gws in (self.banned_squad_players or []):
+            if actual_gw in (gws or []):
+                banned.add(pid)
+        return banned
+
     def _effective_xp(self, p: int, actual_gw: int) -> float:
         if any(p == pid and actual_gw in gws for pid, gws in self.non_playing_players):
             return 0.0
@@ -909,6 +920,16 @@ class FPLSolver:
             self.prob += (
                 self.variables['u'][t] == pulp.lpSum([self.variables['r'][(p, t)] for p in players]),
                 f"Transfer_Count_Out_{t}",
+            )
+
+        if (
+            self.min_transfers_gw1 > 0
+            and 1 not in fh_internal_gws
+            and self.start_gw not in (self.no_transfer_gws or [])
+        ):
+            self.prob += (
+                self.variables['u'][1] >= self.min_transfers_gw1,
+                "Min_Transfers_GW1",
             )
 
         if getattr(self, '_round_trip_penalty_active', False) and 'round_trip_excess' in self.variables:
@@ -1331,7 +1352,7 @@ class FPLSolver:
         means "sell him", not "pretend he does not exist". A banned player
         who is not owned simply can never be bought (x == 0 caps s at 0).
         """
-        if not self.banned_players:
+        if not self.banned_players and not self.banned_squad_players:
             return
 
         logger.debug("Adding banned player constraints")
@@ -1358,6 +1379,18 @@ class FPLSolver:
                     "Banned player %d is in the initial squad — the plan will sell "
                     "him at the first gameweek transfers are possible",
                     player_id,
+                )
+
+        for player_id, banned_gws in (self.banned_squad_players or []):
+            if (player_id, 1) not in self.variables['x']:
+                continue
+            for gw in (banned_gws or []):
+                t = gw - self.start_gw + 1
+                if not (1 <= t <= self.T) or t in fh_internal_gws:
+                    continue
+                self.prob += (
+                    self.variables['x'][(player_id, t)] == 0,
+                    f"Banned_Squad_{player_id}_GW{gw}",
                 )
 
     def _add_forced_lineup_constraints(self) -> None:
@@ -1904,6 +1937,11 @@ class FPLSolver:
 
         wc_used_first = chips_used.get('wildcard_first_half', 0)
         wc_used_second = chips_used.get('wildcard_second_half', 0)
+        if self.force_wildcard_gw is not None:
+            if self.force_wildcard_gw <= CHIP_WINDOWS['first_half'][1]:
+                wc_used_first = 0
+            else:
+                wc_used_second = 0
         bb_used_first = chips_used.get('bench_boost_first_half', 1)
         bb_used_second = chips_used.get('bench_boost_second_half', 1)
         # Pinned bench_boost_gw overrides half availability for that half
@@ -2668,6 +2706,7 @@ class FPLSolver:
                         and p_in not in banned_set
                         and p_in not in pre_wc_squad
                         and all(p_in not in squads[m] for m in range(t_wc, t))
+                        and all(p_in not in self._banned_squad_ids_for_gw(self.start_gw + m - 1) for m in range(t_wc, t))
                     ]
                     candidates.sort(
                         key=lambda p: (
