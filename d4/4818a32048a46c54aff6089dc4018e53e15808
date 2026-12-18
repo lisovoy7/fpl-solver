@@ -1,0 +1,31 @@
+run.py
+  s_1ef7153b739e8b::t_82458a60cb14d8 529
+api_server.py
+  s_1ef7153b739e8b::t_f61f340482dba8 1991-1995
+tests/test_live_prices.py
+  s_1ef7153b739e8b::t_475539563e465c 153-158,161,173-179
+  s_1ef7153b739e8b::t_748eef8dbb9655 1-19,21-152,159-160,162-172,180-224,229,231-240,243-280,283-320,323-348,350-358
+  s_1ef7153b739e8b::t_1441f59c5f202b 225-228
+  s_1ef7153b739e8b::t_775f367c0bf031 241-242,281-282,321-322
+  s_1ef7153b739e8b::t_c4dfa46fadd882 230
+  s_1ef7153b739e8b::t_a734fc96191eee 349
+  s_1ef7153b739e8b::t_7b45f042433ad5 20
+fpl/api.py
+  s_1ef7153b739e8b::t_30723154a854eb 491-528
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "d44818a32048a46c54aff6089dc4018e53e15808",
+  "prompts": {},
+  "sessions": {
+    "s_1ef7153b739e8b": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "4479f671-7070-4340-a122-4b8b60ffb47a",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
