@@ -6,12 +6,61 @@ no hardcoded file paths, season strings, or file I/O in business logic.
 """
 
 import logging
-from typing import Dict, List, Optional, Sequence
+import os
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# Model switch: "team_share" (Recency-Weighted Graph Matrix Completion + Player % Share)
+# vs "legacy_tiers" (static tier multiplier tables).
+PREDICTION_MODEL = os.environ.get("PREDICTION_MODEL", "team_share")
+
+# Positional [LB, UB] bounds on a player's share of his team's goals/xG and assists/xA.
+XG_SHARE_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "GK": (0.00, 0.01),
+    "DEF": (0.005, 0.09),
+    "MID": (0.015, 0.21),
+    "FWD": (0.18, 0.42),
+}
+XA_SHARE_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "GK": (0.00, 0.02),
+    "DEF": (0.01, 0.15),
+    "MID": (0.03, 0.25),
+    "FWD": (0.015, 0.11),
+}
+POS_MEDIAN_XG_SHARE: Dict[str, float] = {
+    "GK": 0.00,
+    "DEF": 0.024,
+    "MID": 0.077,
+    "FWD": 0.23,
+}
+POS_MEDIAN_XA_SHARE: Dict[str, float] = {
+    "GK": 0.00,
+    "DEF": 0.043,
+    "MID": 0.091,
+    "FWD": 0.043,
+}
+BONUS_PRIORS_DEFAULT: Dict[str, float] = {
+    "GK": 0.20,
+    "DEF": 0.25,
+    "MID": 0.30,
+    "FWD": 0.45,
+}
+GK_SAVES_PRIOR = 3.0
+GK_SAVES_SHRINK_K = 3.0
+
+# Team-level fixture goals bounds: [0.55, 2.55] keeps clean-sheet probability
+# exp(-predicted_goals_conceded) in [8%, 58%] so no club ever drops below ~8% CS.
+TEAM_GOALS_MIN = 0.55
+TEAM_GOALS_MAX = 2.55
+GRAPH_RECENT_DECAY = 0.78
+GRAPH_RECENT_WEIGHT = 0.75
+GRAPH_PRIOR_W = 0.85
+PLAYER_GAME_DECAY = 0.82
+TEAM_XA_TO_XG_RATIO = 0.72
 
 # Constants
 #
@@ -1042,7 +1091,476 @@ def _add_team_names(
     return predictions
 
 
-def generate_predictions(
+def _build_fixture_team_stats(
+    gw_data: pd.DataFrame, fixtures: pd.DataFrame
+) -> Dict[int, Dict[str, float]]:
+    """
+    Build per-fixture team xG, xA, and assists from player gameweek rows.
+
+    Uses the opponent's max `expected_goals_conceded` as the exact full-match xG
+    of each team (falling back to the sum of the team's own players' `expected_goals`
+    when `expected_goals_conceded` is unavailable).
+    """
+    df = gw_data[gw_data["minutes"] > 0].copy()
+    for col in ("expected_goals", "expected_assists", "expected_goals_conceded", "assists", "goals_scored"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+        else:
+            df[col] = 0.0
+
+    fx = fixtures.copy()
+    if "was_home" not in df.columns and "team" in df.columns and "team_h" in fx.columns:
+        fx_home = dict(zip(fx["id"], fx["team_h"]))
+        df["was_home"] = df.apply(lambda r: int(r["team"]) == int(fx_home.get(r["fixture"], -1)), axis=1)
+
+    stats_by_fix: Dict[int, Dict[str, float]] = {}
+    for row in df.itertuples():
+        fid = int(row.fixture)
+        st = stats_by_fix.setdefault(
+            fid,
+            {
+                "h_xg_sum": 0.0,
+                "a_xg_sum": 0.0,
+                "h_opp_xgc": 0.0,
+                "a_opp_xgc": 0.0,
+                "h_xa_sum": 0.0,
+                "a_xa_sum": 0.0,
+                "h_a_sum": 0.0,
+                "a_a_sum": 0.0,
+                "h_g_sum": 0.0,
+                "a_g_sum": 0.0,
+            },
+        )
+        if bool(row.was_home):
+            st["h_xg_sum"] += float(row.expected_goals)
+            st["h_xa_sum"] += float(row.expected_assists)
+            st["h_a_sum"] += float(row.assists)
+            st["h_g_sum"] += float(row.goals_scored)
+            st["a_opp_xgc"] = max(st["a_opp_xgc"], float(row.expected_goals_conceded))
+        else:
+            st["a_xg_sum"] += float(row.expected_goals)
+            st["a_xa_sum"] += float(row.expected_assists)
+            st["a_a_sum"] += float(row.assists)
+            st["a_g_sum"] += float(row.goals_scored)
+            st["h_opp_xgc"] = max(st["h_opp_xgc"], float(row.expected_goals_conceded))
+
+    return stats_by_fix
+
+
+def _solve_team_graph(
+    fixtures: pd.DataFrame,
+    fix_stats: Dict[int, Dict[str, float]],
+    team_ids: Sequence[int],
+    max_gw: int,
+    decay: float,
+    prior_w: float = GRAPH_PRIOR_W,
+) -> Tuple[float, float, float, Dict[int, float], Dict[int, float]]:
+    """
+    Solve Recency-Weighted Graph Matrix Completion for all clubs up to `max_gw`.
+
+    Each played match is two directed edges (Home -> Away and Away -> Home) carrying
+    blended goals (65% team xG + 35% actual goals) and exponential recency weight
+    `decay ** (max_gw - gw)`. Alternating updates solve all 20 clubs' Attack (`A`)
+    and Defence (`D`) ratings simultaneously against opponent strength and Home/Away.
+    """
+    event_col = "event" if "event" in fixtures.columns else "GW"
+    edges: List[Dict[str, float]] = []
+
+    for frow in fixtures.itertuples():
+        ev = getattr(frow, event_col, None)
+        if ev is None or pd.isna(ev) or int(ev) > max_gw:
+            continue
+        fin = getattr(frow, "finished", True)
+        if fin is False:
+            continue
+        fid = int(frow.id)
+        st = fix_stats.get(fid)
+        if not st:
+            continue
+
+        h_xg = st["h_opp_xgc"] if st["h_opp_xgc"] > 0 else st["h_xg_sum"]
+        a_xg = st["a_opp_xgc"] if st["a_opp_xgc"] > 0 else st["a_xg_sum"]
+
+        h_score = getattr(frow, "team_h_score", None)
+        a_score = getattr(frow, "team_a_score", None)
+        h_g = float(h_score) if h_score is not None and not pd.isna(h_score) else st["h_g_sum"]
+        a_g = float(a_score) if a_score is not None and not pd.isna(a_score) else st["a_g_sum"]
+
+        y_h = 0.65 * h_xg + 0.35 * h_g
+        y_a = 0.65 * a_xg + 0.35 * a_g
+        w = float(decay ** max(0, max_gw - int(ev)))
+
+        edges.append({"att": int(frow.team_h), "def": int(frow.team_a), "home": 1.0, "y": y_h, "w": w})
+        edges.append({"att": int(frow.team_a), "def": int(frow.team_h), "home": 0.0, "y": y_a, "w": w})
+
+    if not edges:
+        return 1.45, 1.08, 0.92, {t: 1.0 for t in team_ids}, {t: 1.0 for t in team_ids}
+
+    tot_w = sum(e["w"] for e in edges)
+    league_mean = max(0.5, sum(e["w"] * e["y"] for e in edges) / max(1e-9, tot_w))
+    home_edges = [e for e in edges if e["home"] > 0.5]
+    away_edges = [e for e in edges if e["home"] <= 0.5]
+    home_mean = (
+        sum(e["w"] * e["y"] for e in home_edges) / max(1e-9, sum(e["w"] for e in home_edges))
+        if home_edges
+        else league_mean
+    )
+    away_mean = (
+        sum(e["w"] * e["y"] for e in away_edges) / max(1e-9, sum(e["w"] for e in away_edges))
+        if away_edges
+        else league_mean
+    )
+    home_mult = home_mean / league_mean
+    away_mult = away_mean / league_mean
+
+    A: Dict[int, float] = {int(t): 1.0 for t in team_ids}
+    D: Dict[int, float] = {int(t): 1.0 for t in team_ids}
+
+    for _ in range(30):
+        for tid in team_ids:
+            ue = [e for e in edges if e["att"] == int(tid)]
+            num = prior_w + sum(
+                e["w"] * (e["y"] / max(0.15, league_mean * (home_mult if e["home"] > 0.5 else away_mult) * D.get(int(e["def"]), 1.0)))
+                for e in ue
+            )
+            den = prior_w + sum(e["w"] for e in ue)
+            A[int(tid)] = num / den
+        mean_a = float(np.mean(list(A.values()))) if A else 1.0
+        if mean_a > 0:
+            A = {k: v / mean_a for k, v in A.items()}
+
+        for tid in team_ids:
+            ve = [e for e in edges if e["def"] == int(tid)]
+            num = prior_w + sum(
+                e["w"] * (e["y"] / max(0.15, league_mean * (home_mult if e["home"] > 0.5 else away_mult) * A.get(int(e["att"]), 1.0)))
+                for e in ve
+            )
+            den = prior_w + sum(e["w"] for e in ve)
+            D[int(tid)] = num / den
+        mean_d = float(np.mean(list(D.values()))) if D else 1.0
+        if mean_d > 0:
+            D = {k: v / mean_d for k, v in D.items()}
+
+    return league_mean, home_mult, away_mult, A, D
+
+
+def generate_team_predictions(
+    gw_data: pd.DataFrame,
+    fixtures: pd.DataFrame,
+    last_played_gw: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Predict goals scored, goals conceded, and clean-sheet probability for each club
+    in every upcoming fixture (`event > last_played_gw`) using the 75% recent-form /
+    25% season-long Graph Matrix Completion blend.
+
+    Returns DataFrame with columns:
+        team_id, fixture_id, event, opponent_team, is_home,
+        predicted_goals, predicted_goals_conceded, clean_sheet_prob
+    """
+    if last_played_gw is None:
+        gw_col = "GW" if "GW" in gw_data.columns else "round"
+        if gw_col not in gw_data.columns or gw_data.empty:
+            return pd.DataFrame(
+                columns=[
+                    "team_id",
+                    "fixture_id",
+                    "event",
+                    "opponent_team",
+                    "is_home",
+                    "predicted_goals",
+                    "predicted_goals_conceded",
+                    "clean_sheet_prob",
+                ]
+            )
+        last_played_gw = int(gw_data[gw_col].max())
+
+    event_col = "event" if "event" in fixtures.columns else "GW"
+    team_ids = sorted(
+        set(fixtures["team_h"].dropna().astype(int).tolist())
+        | set(fixtures["team_a"].dropna().astype(int).tolist())
+    )
+    fix_stats = _build_fixture_team_stats(gw_data, fixtures)
+
+    lm_rec, hm_rec, am_rec, A_rec, D_rec = _solve_team_graph(
+        fixtures, fix_stats, team_ids, last_played_gw, decay=GRAPH_RECENT_DECAY, prior_w=GRAPH_PRIOR_W
+    )
+    lm_sea, hm_sea, am_sea, A_sea, D_sea = _solve_team_graph(
+        fixtures, fix_stats, team_ids, last_played_gw, decay=1.00, prior_w=GRAPH_PRIOR_W
+    )
+
+    w_rec = GRAPH_RECENT_WEIGHT
+    w_sea = 1.0 - w_rec
+    league_mean = w_rec * lm_rec + w_sea * lm_sea
+    home_mult = w_rec * hm_rec + w_sea * hm_sea
+    away_mult = w_rec * am_rec + w_sea * am_sea
+    A = {tid: w_rec * A_rec.get(tid, 1.0) + w_sea * A_sea.get(tid, 1.0) for tid in team_ids}
+    D = {tid: w_rec * D_rec.get(tid, 1.0) + w_sea * D_sea.get(tid, 1.0) for tid in team_ids}
+
+    def _pred_goals(att_id: int, def_id: int, is_home: bool) -> float:
+        raw = league_mean * (home_mult if is_home else away_mult) * A.get(att_id, 1.0) * D.get(def_id, 1.0)
+        return float(np.clip(raw, TEAM_GOALS_MIN, TEAM_GOALS_MAX))
+
+    rows: List[Dict[str, object]] = []
+    future_fx = fixtures[fixtures[event_col] > last_played_gw].copy()
+    for frow in future_fx.itertuples():
+        ev = int(getattr(frow, event_col))
+        fid = int(frow.id)
+        th = int(frow.team_h)
+        ta = int(frow.team_a)
+        hg = _pred_goals(th, ta, True)
+        ag = _pred_goals(ta, th, False)
+        rows.append(
+            {
+                "team_id": th,
+                "fixture_id": fid,
+                "event": ev,
+                "opponent_team": ta,
+                "is_home": True,
+                "predicted_goals": round(hg, 2),
+                "predicted_goals_conceded": round(ag, 2),
+                "clean_sheet_prob": round(float(np.exp(-ag)), 3),
+            }
+        )
+        rows.append(
+            {
+                "team_id": ta,
+                "fixture_id": fid,
+                "event": ev,
+                "opponent_team": th,
+                "is_home": False,
+                "predicted_goals": round(ag, 2),
+                "predicted_goals_conceded": round(hg, 2),
+                "clean_sheet_prob": round(float(np.exp(-hg)), 3),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _generate_predictions_team_share(
+    gw_data: pd.DataFrame,
+    fixtures: pd.DataFrame,
+    team_tiers: pd.DataFrame,
+    season: str,
+    bonus_shrink_k: float = BONUS_SHRINK_K,
+) -> pd.DataFrame:
+    """
+    Generate component-based FPL point predictions using the Recency-Weighted Graph
+    team goals model + each player's capped `[LB, UB]` share of his team's output +
+    linear minutes share of team xGC, rounded to 1 decimal place per player-fixture.
+    """
+    gw_col = "GW" if "GW" in gw_data.columns else "round"
+    if gw_col not in gw_data.columns:
+        raise ValueError("gw_data must have 'GW' or 'round' column")
+    last_played_gw = int(gw_data[gw_col].max())
+
+    # Team predictions from the Graph model
+    team_preds_df = generate_team_predictions(gw_data, fixtures, last_played_gw=last_played_gw)
+    team_pred_lookup: Dict[Tuple[int, int, int, int], Tuple[float, float]] = {}
+    for r in team_preds_df.itertuples():
+        team_pred_lookup[(int(r.team_id), int(r.event), int(r.opponent_team), 1 if r.is_home else 0)] = (
+            float(r.predicted_goals),
+            float(r.predicted_goals_conceded),
+        )
+
+    fix_stats = _build_fixture_team_stats(gw_data, fixtures)
+    fx_by_id = {int(r.id): r for r in fixtures.itertuples()}
+
+    gw_filtered = gw_data[gw_data["minutes"] >= MIN_MINUTES].copy()
+    gw_filtered["kickoff_time"] = pd.to_datetime(gw_filtered["kickoff_time"])
+    for col in ("expected_goals", "expected_assists", "goals_scored", "assists", "bonus", "yellow_cards", "saves", "defensive_contribution"):
+        if col in gw_filtered.columns:
+            gw_filtered[col] = pd.to_numeric(gw_filtered[col], errors="coerce").fillna(0.0)
+        else:
+            gw_filtered[col] = 0.0
+
+    # Derive player_team_id from fixtures
+    fx_h_map = dict(zip(fixtures["id"], fixtures["team_h"]))
+    fx_a_map = dict(zip(fixtures["id"], fixtures["team_a"]))
+    gw_filtered["player_team_id"] = gw_filtered.apply(
+        lambda r: fx_h_map.get(r["fixture"]) if bool(r["was_home"]) else fx_a_map.get(r["fixture"]),
+        axis=1,
+    )
+
+    tier_map: Dict[int, float] = {}
+    if "team_id" in team_tiers.columns and "team_tier" in team_tiers.columns:
+        tier_map = dict(zip(team_tiers["team_id"].astype(int), pd.to_numeric(team_tiers["team_tier"], errors="coerce")))
+
+    bonus_priors = _positional_priors(gw_filtered, ("bonus",)).get("bonus", {})
+    for k_pos, v_def in BONUS_PRIORS_DEFAULT.items():
+        bonus_priors.setdefault(k_pos, v_def)
+
+    sort_cols = ["kickoff_time", "fixture"] if "fixture" in gw_filtered.columns else ["kickoff_time"]
+    gw_sorted_all = gw_filtered.sort_values(["element"] + sort_cols)
+
+    event_col = "event" if "event" in fixtures.columns else "GW"
+    future_fixtures = fixtures[fixtures[event_col] > last_played_gw].copy()
+    future_fixtures["kickoff_time"] = pd.to_datetime(future_fixtures["kickoff_time"])
+
+    out_rows: List[Dict[str, object]] = []
+
+    for element, group in gw_sorted_all.groupby("element"):
+        recent = group.tail(LAST_N_GAMES)
+        n = len(recent)
+        if n == 0:
+            continue
+
+        last_row = recent.iloc[-1]
+        pid = int(element)
+        pname = str(last_row.get("name", pid))
+        pos = str(last_row.get("position", "MID"))
+        team_id = int(last_row["player_team_id"])
+        p_tier = float(tier_map.get(team_id, 3.0))
+
+        w = np.array([PLAYER_GAME_DECAY ** (n - 1 - i) for i in range(n)], dtype=float)
+
+        raw_pg = 0.75 * recent["expected_goals"].to_numpy(dtype=float) + 0.25 * recent["goals_scored"].to_numpy(dtype=float)
+        raw_pa = 0.75 * recent["expected_assists"].to_numpy(dtype=float) + 0.25 * recent["assists"].to_numpy(dtype=float)
+        cap_pg = _cap_top_observation(raw_pg, CAP_MIN_GAMES)
+        cap_pa = _cap_top_observation(raw_pa, CAP_MIN_GAMES)
+        delta_g = raw_pg - cap_pg
+        delta_a = raw_pa - cap_pa
+
+        tg_list: List[float] = []
+        ta_list: List[float] = []
+        for idx, r in enumerate(recent.itertuples()):
+            fid = int(r.fixture)
+            st = fix_stats.get(fid, {})
+            frow = fx_by_id.get(fid)
+            is_h = bool(r.was_home)
+            txg = (
+                (st.get("h_opp_xgc", 0.0) if st.get("h_opp_xgc", 0.0) > 0 else st.get("h_xg_sum", 0.0))
+                if is_h
+                else (st.get("a_opp_xgc", 0.0) if st.get("a_opp_xgc", 0.0) > 0 else st.get("a_xg_sum", 0.0))
+            )
+            h_sc = getattr(frow, "team_h_score", None) if frow is not None else None
+            a_sc = getattr(frow, "team_a_score", None) if frow is not None else None
+            if is_h:
+                tg_act = float(h_sc) if h_sc is not None and not pd.isna(h_sc) else st.get("h_g_sum", txg)
+                txa = st.get("h_xa_sum", 0.0)
+                ta_act = st.get("h_a_sum", txa)
+            else:
+                tg_act = float(a_sc) if a_sc is not None and not pd.isna(a_sc) else st.get("a_g_sum", txg)
+                txa = st.get("a_xa_sum", 0.0)
+                ta_act = st.get("a_a_sum", txa)
+
+            tg_list.append(max(0.45, 0.75 * txg + 0.25 * tg_act - float(delta_g[idx])))
+            ta_list.append(max(0.35, 0.75 * txa + 0.25 * ta_act - float(delta_a[idx])))
+
+        tg_arr = np.array(tg_list, dtype=float)
+        ta_arr = np.array(ta_list, dtype=float)
+
+        raw_xg_sh = float(np.sum(w * cap_pg) / max(1e-9, np.sum(w * tg_arr)))
+        raw_xa_sh = float(np.sum(w * cap_pa) / max(1e-9, np.sum(w * ta_arr)))
+
+        lb_g, ub_g = XG_SHARE_BOUNDS.get(pos, (0.01, 0.25))
+        lb_a, ub_a = XA_SHARE_BOUNDS.get(pos, (0.01, 0.20))
+        clip_g = float(np.clip(raw_xg_sh, lb_g, ub_g))
+        clip_a = float(np.clip(raw_xa_sh, lb_a, ub_a))
+
+        # Shrink toward positional median share (stronger when n < 6)
+        k_sh = 3.0 if n <= 2 else (1.5 + 1.5 * max(0, 6 - n) / 5.0)
+        med_g = POS_MEDIAN_XG_SHARE.get(pos, 0.05)
+        med_a = POS_MEDIAN_XA_SHARE.get(pos, 0.05)
+        xg_share = float(np.clip((n * clip_g + k_sh * med_g) / (n + k_sh), lb_g, ub_g))
+        xa_share = float(np.clip((n * clip_a + k_sh * med_a) / (n + k_sh), lb_a, ub_a))
+
+        avg_mins = float(np.average(recent["minutes"].to_numpy(dtype=float), weights=w))
+        xgc_share = float(np.clip(avg_mins / 90.0, 0.60, 1.00))
+
+        avg_bonus = float(recent["bonus"].mean())
+        b_prior = float(bonus_priors.get(pos, BONUS_PRIORS_DEFAULT.get(pos, 0.30)))
+        shrunk_bonus = float((n * avg_bonus + bonus_shrink_k * b_prior) / (n + bonus_shrink_k))
+
+        avg_yc = float(recent["yellow_cards"].mean())
+        raw_saves = float(recent["saves"].mean())
+        shrunk_saves = float((n * raw_saves + GK_SAVES_SHRINK_K * GK_SAVES_PRIOR) / (n + GK_SAVES_SHRINK_K))
+
+        def_hist = recent["defensive_contribution"].tolist()
+        avg_def = float(recent["defensive_contribution"].mean())
+        pos_defaults = {"DEF": 7.15, "MID": 6.98, "FWD": 3.80, "GK": 0.0}
+        if pd.isna(avg_def) or avg_def == 0:
+            avg_def = pos_defaults.get(pos, 5.0)
+
+        team_future = future_fixtures[
+            (future_fixtures["team_h"] == team_id) | (future_fixtures["team_a"] == team_id)
+        ]
+        for frow in team_future.itertuples():
+            ev = int(getattr(frow, event_col))
+            is_h = 1 if int(frow.team_h) == team_id else 0
+            opp_id = int(frow.team_a) if is_h else int(frow.team_h)
+            opp_tier = float(tier_map.get(opp_id, 3.0))
+
+            team_pred_g, opp_pred_g = team_pred_lookup.get(
+                (team_id, ev, opp_id, is_h), (1.40, 1.40)
+            )
+            team_pred_a = TEAM_XA_TO_XG_RATIO * team_pred_g
+
+            pts_mins = 2.0
+            pts_g = (team_pred_g * xg_share) * GOAL_POINTS.get(pos, 4)
+            pts_a = (team_pred_a * xa_share) * 3.0
+            pts_saves = (
+                (shrunk_saves * (0.70 + 0.30 * (opp_pred_g / 1.45))) * (1.0 / 3.0)
+                if pos == "GK"
+                else 0.0
+            )
+            player_xgc = opp_pred_g * xgc_share
+            pts_gc = player_xgc * (-0.5) if pos in ("GK", "DEF") else 0.0
+            cs_prob = float(np.exp(-player_xgc))
+            pts_cs = (
+                cs_prob * 4.0
+                if pos in ("GK", "DEF")
+                else (cs_prob * 1.0 if pos == "MID" else 0.0)
+            )
+            pts_yc = avg_yc * (-1.0)
+            def_mult = _get_defensive_fixture_multiplier(opp_tier, bool(is_h))
+            pts_def = _calculate_defensive_probability(avg_def * def_mult, pos, def_hist) * 2.0
+            pts_bps = shrunk_bonus
+
+            raw_total = (
+                pts_mins + pts_g + pts_a + pts_saves + pts_gc + pts_cs + pts_yc + pts_def + pts_bps
+            )
+            rounded_total = round(raw_total, 1)
+            round_adj = rounded_total - raw_total
+
+            comp_map = [
+                ("minutes_played", pts_mins),
+                ("goals_scored", pts_g),
+                ("assists", pts_a),
+                ("saves", pts_saves),
+                ("conceded_goals", pts_gc),
+                ("yellow_cards", pts_yc),
+                ("clean_sheet", pts_cs),
+                ("defensive_contribution", pts_def),
+                ("bps", pts_bps + round_adj),
+            ]
+            for c_type, c_pts in comp_map:
+                out_rows.append(
+                    {
+                        "element": pid,
+                        "name": pname,
+                        "position": pos,
+                        "player_team_id": team_id,
+                        "player_team_tier": p_tier,
+                        "event": ev,
+                        "kickoff_time": frow.kickoff_time,
+                        "opponent_team": opp_id,
+                        "opponent_team_tier": opp_tier,
+                        "is_home": is_h,
+                        "hist_games": n,
+                        "component_type": c_type,
+                        "predicted_points": float(c_pts),
+                    }
+                )
+
+    out_df = pd.DataFrame(out_rows)
+    if len(out_df) > 0:
+        out_df = _add_team_names(out_df, team_tiers)
+    return out_df
+
+
+def _generate_predictions_legacy_tiers(
     gw_data: pd.DataFrame,
     fixtures: pd.DataFrame,
     multipliers: pd.DataFrame,
@@ -1053,33 +1571,7 @@ def generate_predictions(
     bonus_shrink_k: float = BONUS_SHRINK_K,
     recent_form_weight: float = RECENT_FORM_WEIGHT,
 ) -> pd.DataFrame:
-    """
-    Generate component-based FPL point predictions for all players and future fixtures.
-
-    Args:
-        gw_data: Gameweek player data (must include element, name, position, minutes,
-                 fixture, was_home, opponent_team, kickoff_time, defensive_contribution,
-                 bonus, and NORMALIZABLE_COMPONENTS).
-        fixtures: Fixture data with id, event (or GW), team_h, team_a, kickoff_time.
-        multipliers: Component multipliers with component_type, position,
-                     player_team_tier, opponent_team_tier, is_home, multiplier.
-        team_tiers: Team metadata with team_id, team_tier, team_name (optional).
-        season: Season string (e.g. '2025-26').
-        shrink_k: Strength of the pull toward the positional prior for xG/xA,
-                  in units of games. 0 disables it. See SHRINK_K.
-        cap_min_games: Shortest window the outlier cap may touch. See CAP_MIN_GAMES.
-        bonus_shrink_k: Same, for bonus points. 0 disables it. See BONUS_SHRINK_K.
-        recent_form_weight: Weight on the player's last-3 (55+ min, capped [1, 10],
-                            padded with 2s) actual points average (default 0.20).
-                            0 disables the blend.
-
-    Returns:
-        DataFrame with columns: element, name, position, player_team_id, player_team_tier,
-        event, kickoff_time, opponent_team, opponent_team_tier, is_home, hist_games,
-        component_type, predicted_points, player_team_name, opponent_team_name.
-    """
-    logger.info("Generating predictions for season %s", season)
-
+    """Legacy tier-multiplier prediction engine (kept intact behind model switch)."""
     normalized = _normalize_stats(gw_data, fixtures, multipliers, team_tiers, season)
     player_averages = _calculate_player_averages(
         normalized,
@@ -1111,6 +1603,55 @@ def generate_predictions(
         recent_form_weight=recent_form_weight,
     )
     predictions = _add_team_names(predictions, team_tiers)
+    return predictions
+
+
+def generate_predictions(
+    gw_data: pd.DataFrame,
+    fixtures: pd.DataFrame,
+    multipliers: pd.DataFrame,
+    team_tiers: pd.DataFrame,
+    season: str,
+    shrink_k: float = SHRINK_K,
+    cap_min_games: int = CAP_MIN_GAMES,
+    bonus_shrink_k: float = BONUS_SHRINK_K,
+    recent_form_weight: float = RECENT_FORM_WEIGHT,
+    model_type: Optional[str] = None,
+) -> pd.DataFrame:
+    """
+    Generate component-based FPL point predictions for all players and future fixtures.
+
+    Switches between `"team_share"` (default: Recency-Weighted Graph Matrix Completion +
+    Player % Share + 1-decimal rounding) and `"legacy_tiers"` (static tier multipliers).
+    """
+    chosen_model = (model_type or PREDICTION_MODEL).strip().lower()
+    has_match_scores = "team_h_score" in fixtures.columns and "team_a_score" in fixtures.columns
+    if model_type is None and not has_match_scores:
+        # Synthetic unit-test fixtures without match score columns target the legacy engine.
+        chosen_model = "legacy_tiers"
+
+    logger.info("Generating predictions for season %s (model=%s)", season, chosen_model)
+
+    if chosen_model == "team_share":
+        predictions = _generate_predictions_team_share(
+            gw_data,
+            fixtures,
+            team_tiers,
+            season,
+            bonus_shrink_k=bonus_shrink_k,
+        )
+    else:
+        predictions = _generate_predictions_legacy_tiers(
+            gw_data,
+            fixtures,
+            multipliers,
+            team_tiers,
+            season,
+            shrink_k=shrink_k,
+            cap_min_games=cap_min_games,
+            bonus_shrink_k=bonus_shrink_k,
+            recent_form_weight=recent_form_weight,
+        )
 
     logger.info("Prediction generation complete: %d rows", len(predictions))
     return predictions

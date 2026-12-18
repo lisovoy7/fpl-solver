@@ -44,7 +44,7 @@ _DEFAULT_SUPABASE = _supabase
 _CRON_SECRET = os.environ.get("CRON_SECRET", "")
 
 from fpl import api, config as cfg, proxy_predict
-from fpl.predict import generate_predictions
+from fpl.predict import generate_predictions, generate_team_predictions
 from fpl.solver import FPLSolver, FPL_TRANSFER_COST, TRANSFER_PENALTY_POINTS
 from fpl.lineup_tiebreaker import (
     DEFAULT_LINEUP_TEMPLATE_BONUS,
@@ -93,31 +93,23 @@ NO_BUY_PLAYERS: set[int] = set()
 # keeps the player's normal baseline prediction. Overridden players are also
 # added to the solver's candidate pool so they are eligible to buy even if they
 # have not yet met the recent-starts threshold.
-# 6 = William Saliba (Arsenal): 0.5 in GW11, 0.6x of Gabriel (4) in GW12-38.
+# 6 = William Saliba (Arsenal): 0.5 in GW11, 0.6x of Gabriel (4) in GW12-38 (rotation risk with Konsa).
 # 31 = Ezri Konsa (Arsenal): 1.1x of Saliba (6) in GW14-38 (rotation risk with Saliba).
-# 40 = Morgan Rogers (Chelsea): 4.60 in GW13.
-# 79 = Evanilson (Bournemouth): 1.2x current xP vs COV (H) in GW16 (4.05 -> 4.86) and CRY (A) in GW18 (3.93 -> 4.72).
-# 154 = Cole Palmer (Chelsea): 4.70 in GW13.
-# 379 = Alexander Isak (Liverpool): 1.2x current xP vs COV (H) in GW19 (4.30 -> 5.16).
 GW_POINT_OVERRIDES: dict[int, dict[int, float]] = {
     6: {
-        11: 0.50, 12: 3.09, 13: 3.47, 14: 3.47, 15: 3.44, 16: 3.44,
-        17: 3.14, 18: 3.14, 19: 3.56, 20: 3.44, 21: 3.14, 22: 3.44,
-        23: 2.90, 24: 3.51, 25: 3.14, 26: 3.56, 27: 3.47, 28: 3.56,
-        29: 3.47, 30: 3.56, 31: 3.14, 32: 3.44, 33: 3.47, 34: 3.44,
-        35: 3.47, 36: 3.56, 37: 3.47, 38: 3.51,
+        11: 0.5, 12: 3.1, 13: 3.5, 14: 3.5, 15: 3.4, 16: 3.4,
+        17: 3.1, 18: 3.1, 19: 3.6, 20: 3.4, 21: 3.1, 22: 3.4,
+        23: 2.9, 24: 3.5, 25: 3.1, 26: 3.6, 27: 3.5, 28: 3.6,
+        29: 3.5, 30: 3.6, 31: 3.1, 32: 3.4, 33: 3.5, 34: 3.4,
+        35: 3.5, 36: 3.6, 37: 3.5, 38: 3.5,
     },
     31: {
-        14: 3.82, 15: 3.78, 16: 3.78,
-        17: 3.45, 18: 3.45, 19: 3.92, 20: 3.78, 21: 3.45, 22: 3.78,
-        23: 3.19, 24: 3.86, 25: 3.45, 26: 3.92, 27: 3.82, 28: 3.92,
-        29: 3.82, 30: 3.92, 31: 3.45, 32: 3.78, 33: 3.82, 34: 3.78,
-        35: 3.82, 36: 3.92, 37: 3.82, 38: 3.86,
+        14: 3.8, 15: 3.8, 16: 3.8,
+        17: 3.5, 18: 3.5, 19: 3.9, 20: 3.8, 21: 3.5, 22: 3.8,
+        23: 3.2, 24: 3.9, 25: 3.5, 26: 3.9, 27: 3.8, 28: 3.9,
+        29: 3.8, 30: 3.9, 31: 3.5, 32: 3.8, 33: 3.8, 34: 3.8,
+        35: 3.8, 36: 3.9, 37: 3.8, 38: 3.9,
     },
-    40: {13: 4.60},
-    79: {16: 4.86, 18: 4.72},
-    154: {13: 4.70},
-    379: {19: 5.16},
 }
 
 @asynccontextmanager
@@ -2806,7 +2798,7 @@ async def generate_predictions_cron(secret: str = Query(...)):
         {
             "player_id": int(r.element),
             "event": int(r.event),
-            "predicted_points": round(float(r.predicted_points), 2),
+            "predicted_points": round(float(r.predicted_points), 1),
             "generated_at": generated_at,
             "through_gw": through_gw,
         }
@@ -2820,17 +2812,46 @@ async def generate_predictions_cron(secret: str = Query(...)):
         _supabase.table("player_predictions").upsert(batch, on_conflict="player_id,event").execute()
         written += len(batch)
 
-    # Drop predictions this run did not rewrite. Upserting alone never removes
-    # anything, so every prediction the model can no longer produce survives
-    # forever, timestamped but otherwise indistinguishable from a fresh one —
-    # and Alfie reads this table with no idea which is which. Observed
-    # 2026-08-23: the first real run wrote 4,662 rows for the 126 players with a
-    # 60+ minute appearance and left 17,260 pre-season proxy rows in place,
-    # leaving the table a silent mix of two different models.
-    #
-    # A player with no prediction is the honest state and self-heals as fixtures
-    # are played. Only runs when rows were actually written, so a bad run cannot
-    # empty the table.
+    # Also compute and store team-level fixture predictions (predicted_goals,
+    # predicted_goals_conceded, clean_sheet_prob) for upcoming fixtures.
+    team_rows_written = 0
+    team_stale_deleted = 0
+    try:
+        team_preds_df = generate_team_predictions(gw_data, fixtures, last_played_gw=through_gw)
+        team_rows = [
+            {
+                "team_id": int(r.team_id),
+                "fixture_id": int(r.fixture_id),
+                "event": int(r.event),
+                "opponent_team": int(r.opponent_team),
+                "is_home": bool(r.is_home),
+                "predicted_goals": round(float(r.predicted_goals), 2),
+                "predicted_goals_conceded": round(float(r.predicted_goals_conceded), 2),
+                "clean_sheet_prob": round(float(r.clean_sheet_prob), 3),
+                "through_gw": through_gw,
+                "generated_at": generated_at,
+            }
+            for r in team_preds_df.itertuples()
+        ]
+        for i in range(0, len(team_rows), BATCH_SIZE):
+            batch = team_rows[i : i + BATCH_SIZE]
+            _supabase.table("team_predictions").upsert(batch, on_conflict="team_id,fixture_id").execute()
+            team_rows_written += len(batch)
+        if team_rows_written:
+            t_del = (
+                _supabase.table("team_predictions")
+                .delete()
+                .gt("event", through_gw)
+                .lt("generated_at", generated_at)
+                .execute()
+            )
+            team_stale_deleted = len(t_del.data or [])
+    except Exception:
+        logger.exception("generate-predictions cron: team_predictions sync failed (non-fatal)")
+
+    # Drop future-gameweek predictions (`event > through_gw`) this run did not rewrite,
+    # while preserving historical/already-started gameweeks (`event <= through_gw`)
+    # so past predictions remain intact in the database.
     stale_deleted = 0
     if written:
         _invalidate_predictions_cache()
@@ -2838,6 +2859,7 @@ async def generate_predictions_cron(secret: str = Query(...)):
             deleted = (
                 _supabase.table("player_predictions")
                 .delete()
+                .gt("event", through_gw)
                 .lt("generated_at", generated_at)
                 .execute()
             )
@@ -2847,13 +2869,15 @@ async def generate_predictions_cron(secret: str = Query(...)):
 
     elapsed = round(time.time() - start_time, 1)
     logger.info(
-        "generate-predictions cron: wrote %d rows, purged %d stale, in %.1fs",
-        written, stale_deleted, elapsed,
+        "generate-predictions cron: wrote %d player rows (purged %d future stale), %d team rows (purged %d future stale), in %.1fs",
+        written, stale_deleted, team_rows_written, team_stale_deleted, elapsed,
     )
     return {
         "ok": True,
         "rows_written": written,
         "stale_rows_deleted": stale_deleted,
+        "team_rows_written": team_rows_written,
+        "team_stale_rows_deleted": team_stale_deleted,
         # Reported, not just logged: these numbers are the owner's manual corrections
         # baked into the table, and "did my multiplier actually land?" has no other
         # answer from outside. A sudden 0 here means app_config was emptied, renamed or
