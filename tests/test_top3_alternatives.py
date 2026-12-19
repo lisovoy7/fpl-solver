@@ -185,6 +185,24 @@ def test_roll_produces_no_alternatives():
     assert res["alternatives"] == []
 
 
+def test_gw1_wildcard_produces_no_alternatives():
+    preds = _build_preds(
+        weak_defs=[103, 104, 105, 106],
+        cand_scores={201: 9.5, 202: 9.0, 203: 8.5, 204: 8.0, 205: 7.5, 206: 7.0, 207: 6.5, 208: 6.0},
+    )
+    res = _run_with_predictions(
+        preds,
+        free_transfers=1,
+        use_chips=True,
+        wildcards_used=0,
+        force_wildcard_gw=START_GW,
+    )
+    gw0 = res["gameweeks"][0]
+    assert gw0["chip"] == "wildcard"
+    assert len(gw0["transfers_in"]) >= 4
+    assert res["alternatives"] == []
+
+
 def test_one_sub_sequential_alternatives_and_3gw_ban():
     # 1 weak DEF (103), 1 FT -> Run 1 buys 201 (9.0), Opt 2 blocks 201 for 3 GWs and buys 202 (8.5),
     # Opt 3 blocks [201, 202] for 3 GWs and buys 203 (8.0).
@@ -326,6 +344,7 @@ def test_chips_pinned_identically_and_buy_allowed_after_3gw_ban():
 
 if __name__ == "__main__":
     test_roll_produces_no_alternatives()
+    test_gw1_wildcard_produces_no_alternatives()
     test_one_sub_sequential_alternatives_and_3gw_ban()
     test_two_subs_parallel_alternatives()
     test_three_subs_blocks_two_out_of_three()
