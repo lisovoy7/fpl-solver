@@ -1,0 +1,22 @@
+tests/test_top3_alternatives.py
+  s_9c9a27a1f45054::t_5dfbc07baec052 347
+  s_9c9a27a1f45054::t_3ccef187b122d1 188-205
+api_server.py
+  s_9c9a27a1f45054::t_6a04af31725fda 2671
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "d2e86e55b3e68fd2ea6111208f99be9b24200135",
+  "prompts": {},
+  "sessions": {
+    "s_9c9a27a1f45054": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "036aa31a-edae-48fb-bed1-fcec4fb6844e",
+        "model": "gemini-4-argon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
