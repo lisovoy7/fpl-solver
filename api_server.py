@@ -2668,7 +2668,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
 
     alternatives: List[dict] = []
     gw0 = (result.get("gameweeks") or [None])[0]
-    if horizon > 1 and gw0 and gw0.get("chip") != "free_hit":
+    if horizon > 1 and gw0 and gw0.get("chip") not in ("free_hit", "wildcard"):
         blocked_gws = [current_gw + offset for offset in range(min(3, horizon))]
         blocked_gw_set = set(blocked_gws)
         user_forced_ids: set[int] = set()
