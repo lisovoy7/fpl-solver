@@ -182,6 +182,61 @@ def _run_optimize(bootstrap, gw_data, predictions, fixtures, req: OptimizeReques
         return asyncio.run(api_server._optimize_inner(req))
 
 
+def test_free_hit_budget_and_reversion_in_api() -> None:
+    # 104 has risen £0.4m above his sale value. Retain him and swap a
+    # £5.0m defender for a £5.6m defender with £0.8m in the bank.
+    boot, data, preds, fixtures, selling = _make_fixtures(
+        {}, {104: 54, 201: 56}, {104: 5.0}, {},
+    )
+    target = (set(SQUAD) - {103}) | {201}
+    for chip in ("free_hit", "wildcard"):
+        req = OptimizeRequest(
+            team_id=999999, planning_horizon=3, display_horizon=3,
+            solver="highs", free_transfers=2, use_chips=True, squad=SQUAD,
+            selling_prices=selling, bank=0.8, total_budget=75.8,
+            free_hits_used=0 if chip == "free_hit" else 2,
+            wildcards_used=0 if chip == "wildcard" else 2,
+            no_transfer_gws=[17, 18],
+            forced_squad=[{"player": pid, "gameweeks": [16]} for pid in sorted(target)],
+            **{f"force_{chip}_gw": 16},
+        )
+        weeks = _run_optimize(boot, data, preds, fixtures, req)["gameweeks"]
+        first = weeks[0]
+        assert first["chip"] == chip
+        assert {p["id"] for p in first["starters"] + first["bench"]} == target
+        if chip == "free_hit":
+            assert first["free_hit_bank"] == 0.2
+            assert [w["bank"] for w in weeks] == [0.8] * 3
+            assert {p["id"] for p in weeks[1]["starters"] + weeks[1]["bench"]} == set(SQUAD)
+        else:
+            assert [p["id"] for p in first["transfers_out"]] == [103]
+            assert [p["id"] for p in first["transfers_in"]] == [201]
+            assert [w["bank"] for w in weeks] == [0.2] * 3
+            assert "free_hit_bank" not in first
+        assert "free_hit_bank" not in weeks[1]
+
+
+def test_future_locked_free_hit_preserves_required_discount() -> None:
+    # Selling 103 for a much better performer would be the best regular move
+    # in GW16, but leaves us £0.6m short of the locked GW17 Free Hit.
+    boot, data, preds, fixtures, selling = _make_fixtures(
+        {}, {103: 56}, {103: 5.0}, {103: 0, 201: 15},
+    )
+    req = OptimizeRequest(
+        team_id=999999, planning_horizon=3, display_horizon=3,
+        solver="highs", free_transfers=1, use_chips=True,
+        squad=SQUAD, selling_prices=selling, bank=0, total_budget=75,
+        free_hits_used=0, wildcards_used=2, force_free_hit_gw=17,
+        forced_squad=[{"player": pid, "gameweeks": [17]} for pid in SQUAD],
+    )
+    result = _run_optimize(boot, data, preds, fixtures, req)
+    for plan in [result, *result.get("alternatives", [])]:
+        before, free_hit, _ = plan["gameweeks"]
+        assert 103 not in {p["id"] for p in before["transfers_out"]}
+        assert free_hit["free_hit_bank"] == 0
+        assert {p["id"] for p in free_hit["starters"] + free_hit["bench"]} == set(SQUAD)
+
+
 def test_apply_live_prices_updates_values_without_mutating_cache():
     gw_data = pd.DataFrame([
         {"element": 173, "round": 14, "value": 40},

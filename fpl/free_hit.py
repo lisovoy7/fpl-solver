@@ -7,7 +7,7 @@ All data passed as parameters; no hardcoded file paths.
 
 import concurrent.futures
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -637,6 +637,7 @@ def calculate_optimal_free_hit_squad(
     non_playing_players: Optional[List[Tuple[int, List[int]]]] = None,
     forced_formation: Optional[Dict[str, int]] = None,
     bench_fodder_df: Optional[pd.DataFrame] = None,
+    selling_discounts: Optional[Dict[int, float]] = None,
 ) -> Dict:
     """
     Calculate optimal Free Hit squad for a gameweek.
@@ -774,6 +775,7 @@ def calculate_optimal_free_hit_squad(
         forced_captain=forced_captain_for_gw,
         forced_vice_captain=forced_vice_captain_for_gw,
         forced_formation=forced_formation,
+        selling_discounts=selling_discounts,
     )
 
     # Fallback: when the regular-starter pool cannot form a feasible 15-man squad
@@ -814,6 +816,7 @@ def calculate_optimal_free_hit_squad(
                 forced_vice_captain=forced_vice_captain_for_gw,
                 forced_formation=forced_formation,
                 fodder_only_players=fodder_only,
+                selling_discounts=selling_discounts,
             )
             if fallback_solution["status"] == "Optimal":
                 logger.info(
@@ -852,6 +855,7 @@ def _solve_free_hit_milp(
     bench_gk_weight: float = FH_BENCH_GK_WEIGHT,
     bench_top2_outfield_weight: float = FH_BENCH_TOP2_OUTFIELD_WEIGHT,
     fodder_only_players: Optional[set] = None,
+    selling_discounts: Optional[Dict[int, float]] = None,
 ) -> Dict:
     """Solve the Free Hit MILP: maximize lineup + captain + weighted bench cover."""
     players = gw_data["element"].tolist()
@@ -923,7 +927,11 @@ def _solve_free_hit_milp(
         prob += pulp.lpSum([x[p] for p in pos_players]) == count
 
     # Budget
-    prob += pulp.lpSum([costs[p] * x[p] for p in players]) <= budget
+    # Budget includes the sale proceeds of all 15. Keeping one for the
+    # Free Hit forgoes only those proceeds, not his full purchase price.
+    discounts = selling_discounts or {}
+    net_cost = {p: costs[p] - discounts.get(p, 0) for p in players}
+    prob += pulp.lpSum(net_cost[p] * x[p] for p in players) <= budget
 
     # Club limit
     unique_teams = set(teams.values())
@@ -1025,7 +1033,7 @@ def _solve_free_hit_milp(
         # Keep reported total_points as pure starting XI + captain expected points
         # so Free Hit bench weights never inflate FH vs non-FH scenario comparisons.
         total_points = float(sum(points[p] for p in lineup) + points[captain])
-        squad_cost = sum(costs[p] for p in squad)
+        squad_cost = sum(net_cost[p] for p in squad)
 
         squad_details: Dict[str, List[Dict]] = {}
         for pos in ["GK", "DEF", "MID", "FWD"]:
@@ -1084,6 +1092,7 @@ def calculate_free_hit_benefits_for_horizon(
     forced_formation: Optional[Dict[str, int]] = None,
     blocked_gws: Optional[List[int]] = None,
     bench_fodder_df: Optional[pd.DataFrame] = None,
+    selling_discounts: Optional[Dict[int, float]] = None,
 ) -> Dict[int, Dict]:
     """
     Pre-calculate Free Hit benefits for all unblocked GWs in the planning horizon.
@@ -1117,6 +1126,7 @@ def calculate_free_hit_benefits_for_horizon(
                 non_playing_players=non_playing_players,
                 forced_formation=forced_formation if gw == start_gw else None,
                 bench_fodder_df=bench_fodder_df,
+                selling_discounts=selling_discounts,
             )
             if fh_result["total_points"] > 0:
                 logger.debug(
@@ -1153,3 +1163,54 @@ def calculate_free_hit_benefits_for_horizon(
 
     logger.debug("Pre-calculated Free Hit benefits for %d gameweeks", len(fh_benefits))
     return fh_benefits
+
+
+class FreeHitPlans:
+    """Per-request Free Hit squads, repriced against each permanent plan."""
+
+    def __init__(
+        self, start_gw: int, planning_horizon: int, selling_discounts: Dict[int, float],
+        blocked_gws: Optional[List[int]] = None, **inputs: Any,
+    ) -> None:
+        self.start_gw = start_gw
+        self.discounts = selling_discounts
+        self.inputs = inputs
+        self.initial = calculate_free_hit_benefits_for_horizon(
+            start_gw, planning_horizon, blocked_gws=blocked_gws,
+            selling_discounts=selling_discounts, **inputs,
+        )
+        # A recalculation is always in a later week, so the opening formation
+        # pin no longer applies. `inputs` is local to this request.
+        self.inputs.pop("forced_formation", None)
+        self.cache: Dict[Tuple[int, frozenset[int]], Dict] = {}
+
+    def for_solution(self, solution: dict, gws: List[int]) -> Optional[Dict[int, Dict]]:
+        """Only re-solve when lost discounts make the precomputed team too expensive.
+
+        Losing a discount can only shrink the feasible set. If the original
+        winner still fits it remains optimal, even when its spare cash changes.
+        """
+        result = {}
+        for gw in gws:
+            plan = self.initial.get(gw)
+            if not plan or plan["status"] != "Optimal":
+                return None
+            retained = set(self.discounts)
+            for t in range(1, gw - self.start_gw + 1):
+                retained.intersection_update(solution["squads"][t])
+            lost = sum(self.discounts.get(p, 0) for p in plan["squad"] if p not in retained)
+            if lost > plan["unused_budget"]:
+                key = (gw, frozenset(retained))
+                if key not in self.cache:
+                    self.cache[key] = calculate_optimal_free_hit_squad(
+                        gw=gw, selling_discounts={p: self.discounts[p] for p in retained},
+                        **self.inputs,
+                    )
+                plan = self.cache[key]
+                if plan["status"] != "Optimal":
+                    return None
+            elif lost:
+                plan = {**plan, "squad_cost": plan["squad_cost"] + lost,
+                        "unused_budget": plan["unused_budget"] - lost}
+            result[gw] = plan
+        return result

@@ -110,6 +110,8 @@ def main():
         tr = solution["transfers"][t]
         spent = sum(market[p] for p in tr["in"])
         raised = sum(sale[p] for p in tr["out"])
+        for p in tr["in"]:
+            sale[p] = market[p]  # A repurchase resets the selling price.
         running = running + raised - spent
         reported = solution["bank"][t]
         flag = ""

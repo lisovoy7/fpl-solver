@@ -54,7 +54,7 @@ from fpl.lineup_tiebreaker import (
 )
 from fpl.free_hit import (
     CHIP_WINDOWS,
-    generate_chip_scenarios, calculate_free_hit_benefits_for_horizon,
+    generate_chip_scenarios, FreeHitPlans,
     build_free_hit_bench_fodder_df, needs_main_pool_bench_fodder,
     triple_captain_candidate_gws, find_best_triple_captain_gw,
     bench_boost_candidate_gws, find_best_bench_boost_gw,
@@ -1490,8 +1490,10 @@ def _format_solution(
                 gw_pts += expected_points.get((pid, gw), 0)
 
         fh_squad = None
+        fh_bank = None
         if chip == "free_hit" and fh_benefits and gw in fh_benefits:
             fh = fh_benefits[gw]
+            fh_bank = fh.get("unused_budget")
             gw_pts = fh.get("total_points", 0)
             if fh.get("squad_details"):
                 fh_squad = fh["squad_details"]
@@ -1600,6 +1602,8 @@ def _format_solution(
             # from the previous gameweek unchanged.
             "bank": round(bank_units / 10, 1) if bank_units is not None else None,
         }
+        if fh_bank is not None:
+            gw_entry["free_hit_bank"] = round(fh_bank / 10, 1)
         gameweeks_output.append(gw_entry)
 
     # The MILP is charged TRANSFER_PENALTY_POINTS a hit, which is deliberately stiffer
@@ -2147,9 +2151,11 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         excluded_players=list(pool_exclude) + list(banned_owned),
     )
     fh_benefits: dict = {}
+    fh_plans = None
     if any(s["free_hit_gws"] for s in chip_scenarios):
-        fh_benefits = calculate_free_hit_benefits_for_horizon(
+        fh_plans = FreeHitPlans(
             start_gw=current_gw, planning_horizon=horizon, budget=total_budget,
+            selling_discounts=selling_discounts,
             predictions_df=predictions, gw_data_df=gw_data,
             watchlist_players=fh_watchlist,
             forced_lineup_players=forced_lineup_tuples,
@@ -2162,6 +2168,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             blocked_gws=req.no_free_hit_gws,
             bench_fodder_df=bench_fodder_df,
         )
+        fh_benefits = fh_plans.initial
         # Drop any scenario whose Free Hit sub-problem is infeasible (even after the
         # bench-fodder fallback). The main MILP zeroes Free Hit gameweeks and skips
         # their lineup constraints, so keeping an infeasible FH scenario would let the
@@ -2353,9 +2360,12 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             on_progress=lambda done, total: on_progress("scenarios", done, total),
         )
 
-    def _as_result(raw: dict) -> dict:
+    def _as_result(raw: dict) -> Optional[dict]:
         scenario = raw["scenario"]
-        fh_total = sum(fh_benefits.get(gw, {}).get("total_points", 0) for gw in scenario["free_hit_gws"])
+        plans = fh_plans.for_solution(raw["solution"], scenario["free_hit_gws"]) if fh_plans else {}
+        if plans is None:
+            return None
+        fh_total = sum(plan["total_points"] for plan in plans.values())
         fh_pen = sum(_fh_early_penalty(gw) for gw in scenario["free_hit_gws"])
         paid_total = sum(
             int(tr.get("paid_transfers", 0))
@@ -2375,7 +2385,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
                 scen_name = f"{scen_name} | {tag}"
         return {"scenario_name": scen_name, "free_hit_gws": scenario["free_hit_gws"],
                 "bench_boost_gw": bb_gw_chosen, "solution": raw["solution"],
-                "squad_points": raw["squad_points"], "scenario": scenario,
+                "squad_points": raw["squad_points"], "scenario": scenario, "fh_plans": plans,
                 "total_points": raw["base_points"] + fh_total,
                 "selection_points": raw["base_points"] + fh_total + hit_offset - fh_pen}
 
@@ -2384,6 +2394,8 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         if raw["status"] != "solved":
             continue
         result = _as_result(raw)
+        if result is None:
+            continue
         scenario_results.append(result)
 
         if result["selection_points"] > best_selection:
@@ -2393,9 +2405,8 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
 
     # ── EXPERIMENTAL shadow evaluation of Free Hit pruning — logging only. ──
     # Question under test: could the 16 "FH in GW g" scenarios be pruned to a
-    # top-K before solving, the way BB/TC placements already are? A scenario's
-    # total is base_points + fh_benefits[g] and the second term is exact and
-    # precomputed, so a cheap rank only has to predict the base term's variation.
+    # top-K before solving, the way BB/TC placements already are?
+    # The precomputed FH points are an upper estimate before permanent sales.
     # Two candidate rankings, logged against the truth the full enumeration just
     # produced: the FH week's own precomputed points ("benefit"), and that minus
     # what the no-chip plan scored the same week ("uplift" — the opportunity cost
@@ -2587,25 +2598,11 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         ):
             if raw["status"] != "solved":
                 continue
-            scenario = raw["scenario"]
-            fh_total = sum(fh_benefits.get(gw, {}).get("total_points", 0) for gw in scenario["free_hit_gws"])
-            fh_pen = sum(_fh_early_penalty(gw) for gw in scenario["free_hit_gws"])
-            paid_total = sum(
-                int(tr.get("paid_transfers", 0))
-                for tr in (raw["solution"].get("transfers") or {}).values()
-            )
-            hit_offset = (FPL_TRANSFER_COST - TRANSFER_PENALTY_POINTS) * paid_total
-            total_points = raw["base_points"] + fh_total
-            selection_points = total_points + hit_offset - fh_pen
-
-            if selection_points > best_selection:
-                best_selection = selection_points
-                best_total = total_points
-                best_result = {"scenario_name": scenario["name"], "free_hit_gws": scenario["free_hit_gws"],
-                               "bench_boost_gw": scenario["bench_boost_gw"], "solution": raw["solution"],
-                               "squad_points": raw["squad_points"], "scenario": scenario,
-                               "total_points": total_points,
-                               "selection_points": selection_points}
+            candidate = _as_result(raw)
+            if candidate is not None and candidate["selection_points"] > best_selection:
+                best_selection = candidate["selection_points"]
+                best_total = candidate["total_points"]
+                best_result = candidate
 
     if not best_result:
         if any(r.get("status") == "time_limited" for r in raw_results):
@@ -2623,7 +2620,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     # Apply the invisible bench-vs-lineup template tie-breaker ONLY to the winning
     # plan so transfers, chips, and scenario selection remain 100% pure xP while
     # close starting-XI vs bench calls favour higher-ownership / higher-price players.
-    fh_benefits_final = fh_benefits
+    fh_benefits_final = dict(best_result["fh_plans"])
     lineup_template_bonus = float(
         policy.get("lineup_template_bonus", DEFAULT_LINEUP_TEMPLATE_BONUS)
     )
@@ -2638,8 +2635,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
                 template_bonus,
                 max_bonus=lineup_template_bonus,
             )
-            if fh_benefits and best_result.get("free_hit_gws"):
-                fh_benefits_final = dict(fh_benefits)
+            if fh_benefits_final:
                 for fh_gw in best_result["free_hit_gws"]:
                     if fh_gw not in fh_benefits_final:
                         continue
@@ -2731,7 +2727,9 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
                 if raw_alt.get("status") != "solved":
                     return None
                 scen = raw_alt["scenario"]
-                fh_tot = sum(fh_benefits.get(gw, {}).get("total_points", 0) for gw in scen["free_hit_gws"])
+                alt = _as_result(raw_alt)
+                if alt is None:
+                    return None
                 alt_solver = build_solver(scen, solver_ctx)
                 if alt_solver is None:
                     return None
@@ -2740,9 +2738,9 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
                     alt_solver,
                     alt_solver.players,
                     current_gw,
-                    raw_alt["base_points"] + fh_tot,
+                    alt["total_points"],
                     result["scenario"],
-                    fh_benefits,
+                    alt["fh_plans"],
                     bootstrap,
                 )
                 fmt["blocked_players"] = [_player_info(bootstrap, int(pid)) for pid in blocked_pids]

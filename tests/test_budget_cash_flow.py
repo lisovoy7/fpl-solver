@@ -36,7 +36,7 @@ BANK = 10
 TOTAL_BUDGET = (PRICES[1] - DISCOUNTS[1]) + (PRICES[2] - DISCOUNTS[2]) + BANK  # 146
 
 
-def _model(bank=BANK, budget=TOTAL_BUDGET, pins=()):
+def _model(bank=BANK, budget=TOTAL_BUDGET, pins=(), horizon=HORIZON, wildcard=None):
     """Build the flow + cash-flow model on its own, with transfers pinned.
 
     Squad composition, lineups and points are all left out: none of them touch the
@@ -44,7 +44,7 @@ def _model(bank=BANK, budget=TOTAL_BUDGET, pins=()):
     prediction fixtures. The constraints under test are the real ones.
     """
     solver = FPLSolver(
-        planning_horizon=HORIZON,
+        planning_horizon=horizon,
         budget=budget,
         start_gw=1,
         bank=bank,
@@ -62,18 +62,15 @@ def _model(bank=BANK, budget=TOTAL_BUDGET, pins=()):
     solver.add_squad_flow_constraints()
     solver.add_budget_constraints()
 
-    # Nothing in this model prices a wildcard, so pin it off — otherwise CBC is free to
-    # flip it and extract_solution()'s transfer ledger reads differently run to run.
-    for t in range(1, HORIZON + 1):
-        solver.prob += (solver.variables['wildcard'][t] == 0, f"No_Wildcard_{t}")
+    for t in range(1, horizon + 1):
+        solver.prob += (solver.variables['wildcard'][t] == int(t == wildcard), f"Pin_Wildcard_{t}")
 
     for name, expr in pins:
         solver.prob += (expr(solver), name)
 
-    # Feasibility only, but extract_solution() reads the objective's value, and PuLP
-    # reports None for an objective that holds no live variable (a literal 0, or 0 * x,
-    # both collapse to a constant). A variable pinned to zero is inert and still real.
-    solver.prob += pulp.LpVariable("objective_stub", lowBound=0, upBound=0)
+    # Ask for the fewest moves. A constant objective lets CBC choose any
+    # affordable transfer even in the tests checking that holding is possible.
+    solver.prob += -pulp.lpSum(solver.variables["u"].values())
     return solver
 
 
@@ -116,9 +113,7 @@ def test_sale_raises_selling_price_not_market_price():
 def test_purchase_beyond_the_bank_is_refused():
     """Owning p4 (20.0) is out of reach: 1.0 in the bank plus 13.6 of sellable squad.
 
-    Pinned on ownership rather than on the transfer, because a purchase paired with a
-    sale of the same player in the same gameweek nets to zero and satisfies a pinned
-    `transfer_in` without ever actually holding him.
+    Pinned on ownership to check the final squad's affordability.
     """
     solver = _model(pins=[
         ("Own_4", lambda s: s.variables['x'][(4, 1)] == 1),
@@ -158,6 +153,37 @@ def test_players_the_manager_does_not_own_sell_for_market_price():
     # 1.0 discount — which is what FPL charges for selling and re-buying a risen player.
     assert solution['bank'][2] == after_gw1 + PRICES[3] - PRICES[1]
     assert solution['bank'][2] == BANK - DISCOUNTS[1]
+
+
+def test_same_week_pairs_impossible_even_for_zero_discount_and_wildcards() -> None:
+    for t in (1, 2):
+        for wildcard in (None, t):
+            for pid in (1, 3):
+                solver = _model(wildcard=wildcard)
+                solver.prob += solver.variables["s"][pid, t] == 1
+                solver.prob += solver.variables["r"][pid, t] == 1
+                assert _solve(solver) == "Infeasible", (t, wildcard, pid)
+
+
+def test_minimum_transfer_cannot_be_met_by_standing_still() -> None:
+    solver = _model()
+    solver.prob += solver.variables["u"][1] >= 1
+    for pid in OWNED:
+        solver.prob += solver.variables["x"][pid, 1] == 1
+    assert _solve(solver) == "Infeasible"
+
+
+def test_rebuy_resets_sale_price_in_model_and_report() -> None:
+    # Sell 1 at 90, re-buy at 100, sell again at 100. Repeating the
+    # opening discount would make the fourth move impossible at zero cash.
+    solver = _model(horizon=4, wildcard=1)
+    for t, pid in enumerate([3, 1, 3, 1], 1):
+        solver.prob += solver.variables["x"][pid, t] == 1
+        solver.prob += solver.variables["x"][2, t] == 1
+    assert _solve(solver) == "Optimal"
+    expected = {1: 40, 2: 0, 3: 40, 4: 0}
+    assert {t: v.value() for t, v in solver.variables["bank"].items()} == expected
+    assert solver.extract_solution()["bank"] == expected
 
 
 if __name__ == "__main__":
