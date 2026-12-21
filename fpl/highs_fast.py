@@ -517,6 +517,7 @@ def _build_branch_warm_starts(
         bank = opening_bank
         avail_ft = solver.initial_transfers
         ever_moved: Set[int] = set()
+        originals = set(init_set)
 
         squads_by_t: Dict[int, List[int]] = {}
         s_by_t: Dict[int, List[int]] = {t: [] for t in gameweeks}
@@ -557,7 +558,7 @@ def _build_branch_warm_starts(
                     squad_set = set(wc_squad)
                     for p_out in wc_squad:
                         pos = pos_map[p_out]
-                        sale_v = sell_price_init[p_out] if p_out in init_set else buy_price[p_out]
+                        sale_v = sell_price_init[p_out] if p_out in originals else buy_price[p_out]
                         cash_avail = wc_bank + sale_v
                         cl_out = club_map.get(p_out)
                         out_sc = sum(xp[(p_out, m)] for m in rem_w)
@@ -585,8 +586,10 @@ def _build_branch_warm_starts(
                 s_by_t[t] = ins
                 r_by_t[t] = outs
                 u_by_t[t] = len(ins)
+                # Price only the final changes, not intermediate greedy swaps.
+                bank += sum(sell_price_init[p] if p in originals else buy_price[p] for p in outs)
+                bank -= sum(buy_price[p] for p in ins)
                 squad = wc_squad
-                bank = wc_bank
             else:
                 min_gw1_req = int(getattr(solver, "min_transfers_gw1", 0) or 0) if t == 1 else 0
                 max_moves = 0 if t in no_tr_internal else max(avail_ft, min_gw1_req)
@@ -604,7 +607,7 @@ def _build_branch_warm_starts(
                         if p_out in ever_moved:
                             continue
                         pos = pos_map[p_out]
-                        sale_v = sell_price_init[p_out] if p_out in init_set else buy_price[p_out]
+                        sale_v = sell_price_init[p_out] if p_out in originals else buy_price[p_out]
                         cash_avail = bank + sale_v
                         cl_out = club_map.get(p_out)
                         out_sc = sum(xp[(p_out, m)] for m in rem_w)
@@ -635,6 +638,7 @@ def _build_branch_warm_starts(
                 u_by_t[t] = moves_done
                 avail_ft = min(MAX_FREE_TRANSFERS, avail_ft - moves_done + 1)
 
+            originals.intersection_update(squad)
             squads_by_t[t] = list(squad)
             bank_by_t[t] = bank
             st, cap = pick_lineup_and_cap(squad, t)
@@ -679,8 +683,12 @@ def _build_branch_warm_starts(
                 if col_i is not None:
                     vec[col_i] = val
 
+        originals = set(init_set)
         for t in gameweeks:
             is_wc = t in active_wc
+            originals.intersection_update(squads_by_t[t])
+            for q in originals:
+                _set(solver.variables["original_holding"].get((q, t)), 1.0)
             for q in squads_by_t[t]:
                 _set(solver.variables["x"].get((q, t)), 1.0)
             for q in starters_by_t[t]:

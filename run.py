@@ -25,7 +25,7 @@ from fpl import api, config as cfg, proxy_predict
 from fpl.predict import generate_predictions
 from fpl.solver import FPLSolver, TRANSFER_PENALTY_POINTS
 from fpl.free_hit import (
-    generate_chip_scenarios, calculate_free_hit_benefits_for_horizon,
+    generate_chip_scenarios, FreeHitPlans,
     triple_captain_candidate_gws, find_best_triple_captain_gw,
     bench_boost_candidate_gws, find_best_bench_boost_gw,
 )
@@ -621,12 +621,13 @@ def main() -> None:
         logger.warning("Limiting scenarios from %d to %d", len(chip_scenarios), max_scenarios)
         chip_scenarios = chip_scenarios[:max_scenarios]
 
-    fh_benefits: Dict = {}
+    fh_plans = None
     any_fh = any(s["free_hit_gws"] for s in chip_scenarios)
     if any_fh:
         logger.info("Pre-calculating Free Hit benefits...")
-        fh_benefits = calculate_free_hit_benefits_for_horizon(
+        fh_plans = FreeHitPlans(
             start_gw=current_gw, planning_horizon=horizon, budget=total_budget,
+            selling_discounts=selling_discounts,
             predictions_df=predictions, gw_data_df=gw_data,
             watchlist_players=[p for p in watchlist if p not in set(banned_owned) and p not in set(ineligible_owned)],
             forced_lineup_players=overrides.get("forced_lineup"),
@@ -708,10 +709,11 @@ def main() -> None:
             failed_count += 1
             continue
 
-        fh_total = sum(
-            fh_benefits.get(gw, {}).get("total_points", 0)
-            for gw in scenario["free_hit_gws"]
-        )
+        plans = fh_plans.for_solution(raw["solution"], scenario["free_hit_gws"]) if fh_plans else {}
+        if plans is None:
+            failed_count += 1
+            continue
+        fh_total = sum(plan["total_points"] for plan in plans.values())
         total_points = raw["base_points"] + fh_total
         bb_gws_in_sol = [
             current_gw + t - 1
@@ -732,6 +734,7 @@ def main() -> None:
             "triple_captain_gw": scenario["triple_captain_gw"],
             "base_points": raw["base_points"],
             "free_hit_benefit": fh_total,
+            "fh_plans": plans,
             "total_points": total_points,
             "solution": raw["solution"],
             "squad_points": raw["squad_points"],
@@ -844,10 +847,10 @@ def main() -> None:
             if raw["status"] != "solved":
                 continue
             scenario = raw["scenario"]
-            fh_total = sum(
-                fh_benefits.get(gw, {}).get("total_points", 0)
-                for gw in scenario["free_hit_gws"]
-            )
+            plans = fh_plans.for_solution(raw["solution"], scenario["free_hit_gws"]) if fh_plans else {}
+            if plans is None:
+                continue
+            fh_total = sum(plan["total_points"] for plan in plans.values())
             total_points = raw["base_points"] + fh_total
             if total_points > best_total:
                 best_total = total_points
@@ -858,6 +861,7 @@ def main() -> None:
                     "triple_captain_gw": scenario["triple_captain_gw"],
                     "base_points": raw["base_points"],
                     "free_hit_benefit": fh_total,
+                    "fh_plans": plans,
                     "total_points": total_points,
                     "solution": raw["solution"],
                     "squad_points": raw["squad_points"],
@@ -885,7 +889,7 @@ def main() -> None:
         best_result["solution"], best_solver, best_solver.players,
         current_gw, best_total, best_result["scenario_name"],
         overrides.get("non_playing", []),
-        best_result["free_hit_gws"], fh_benefits,
+        best_result["free_hit_gws"], best_result["fh_plans"],
     )
 
     save_strategy(best_result["solution"], best_result["scenario_name"],

@@ -914,6 +914,9 @@ class FPLSolver:
 
         for p in players:
             initial_owns = 1 if p in self.initial_squad else 0
+            # Flow alone allows buying AND selling the same player, burning
+            # appreciation on a Wildcard or faking a required transfer.
+            self.variables['s' if initial_owns else 'r'][(p, 1)].upBound = 0
             self.prob += (
                 self.variables['x'][(p, 1)] == initial_owns + self.variables['s'][(p, 1)] - self.variables['r'][(p, 1)],
                 f"Initial_Squad_{p}",
@@ -921,6 +924,11 @@ class FPLSolver:
 
         for t in range(2, self.T + 1):
             for p in players:
+                if t not in fh_internal_gws:
+                    self.prob += (
+                        self.variables['s'][p, t] + self.variables['r'][p, t] <= 1,
+                        f"One_Direction_{p}_{t}",
+                    )
                 self.prob += (
                     self.variables['x'][(p, t)]
                     == self.variables['x'][(p, t - 1)] + self.variables['s'][(p, t)] - self.variables['r'][(p, t)],
@@ -1186,12 +1194,8 @@ class FPLSolver:
         owns, who sell for the FPL selling price — purchase price plus half of any rise.
         `selling_discounts` carries that shortfall per player.
 
-        Applied on every sale of an owned player, including a sell-then-buy-back-then-sell
-        round trip within the horizon, where strictly it should only apply the first time.
-        Tracking that needs a per-player indicator chain to distinguish the original
-        holding from a re-bought one, and buying a player back at a higher price than he
-        sold for is rarely part of a good plan anyway. Erring on the pessimistic side of
-        a rare case is the cheap trade.
+        These are opening sale prices. Once sold and bought back, the player
+        sells at market, since the plan assumes no future price changes.
         """
         prices = dict(zip(self.players['element'], self.players['value']))
         return {
@@ -1240,24 +1244,52 @@ class FPLSolver:
         """
         logger.debug("Adding budget (cash flow) constraints")
 
-        players = self.players['element'].tolist()
-        gameweeks = list(range(1, self.T + 1))
         buy_price = dict(zip(self.players['element'], self.players['value']))
         sell_price = self.sale_prices()
         opening = self.opening_bank()
-
-        for t in gameweeks:
-            spent = pulp.lpSum(
-                [float(buy_price[p]) * self.variables['s'][(p, t)] for p in players]
-            )
-            raised = pulp.lpSum(
-                [float(sell_price[p]) * self.variables['r'][(p, t)] for p in players]
-            )
-            previous = opening if t == 1 else self.variables['bank'][t - 1]
+        # With frozen prices, cash + squad liquidation value is invariant.
+        # Only continuously held originals can be worth less than market.
+        # The three bounds pin this AND exactly for integer ownership, without
+        # adding a single binary to the branch-and-bound search.
+        owned = set(self.initial_squad or [])
+        funds = opening + sum(sell_price[p] for p in owned if p in sell_price)
+        discounts = {p: buy_price[p] - sell_price[p] for p in owned
+                     if p in sell_price and buy_price[p] > sell_price[p]}
+        x = self.variables['x']
+        held = self.variables['original_holding'] = {}
+        for t in range(1, self.T + 1):
+            for p in discounts:
+                if t == 1:
+                    held[p, t] = x[p, t]
+                    continue
+                prev = held[p, t - 1]
+                if self.start_gw + t - 1 in self.free_hit_gws:
+                    held[p, t] = prev
+                    continue
+                keep = held[p, t] = pulp.LpVariable(f"original_{p}_{t}", 0, 1)
+                self.prob += keep <= prev
+                self.prob += keep <= x[p, t]
+                self.prob += keep >= prev - self.variables['r'][p, t]
+            market = pulp.LpAffineExpression((x[p, t], float(cost)) for p, cost in buy_price.items())
+            retained = pulp.lpSum(float(d) * held[p, t] for p, d in discounts.items())
             self.prob += (
-                self.variables['bank'][t] == previous + raised - spent,
+                self.variables['bank'][t] == funds - market + retained,
                 f"Bank_Balance_{t}",
             )
+            # Locking a future FH squad can require keeping appreciated players
+            # until then. Don't sell away a necessary discount in an earlier GW.
+            # Exact for 15 locks; a necessary lower bound for partial locks.
+            gw = self.start_gw + t - 1
+            if t > 1 and gw in self.free_hit_gws:
+                locked = (self._forced_starter_ids_for_gw(gw)
+                          | self._forced_squad_ids_for_gw(gw)
+                          | self._forced_bench_ids_for_gw(gw))
+                needed = sum(buy_price.get(p, 0) for p in locked) - funds
+                if needed > 0:
+                    self.prob += (
+                        pulp.lpSum(discounts[p] * held[p, t] for p in locked & discounts.keys()) >= needed,
+                        f"Free_Hit_Retained_Value_{t}",
+                    )
 
         logger.debug(
             "Budget constraints added (opening bank %.1fM, %d discounted players)",
@@ -2505,8 +2537,7 @@ class FPLSolver:
                             break
                 solution['lineups'][t] = {'starters': [p for p in players if p in set(starters)], 'bench': [p for p in players if p in set(bench)]}
 
-        # Cash left after that gameweek's moves, in units. Read straight off the model so
-        # the number reported can never disagree with the constraint that produced it.
+        # Use the constrained balances to check affordability during bench folding.
         # Rounded to the nearest tenth: prices are whole tenths, so anything else is
         # floating-point noise from the LP relaxation.
         for t in gameweeks:
@@ -2546,7 +2577,7 @@ class FPLSolver:
         # Replay the free-transfer ledger from the actual squad transitions, spending
         # free transfers before taking hits. Reading transitions from `solution['squads']`
         # (rather than raw `s`/`r` variables) both reflects any Wildcard bench transfers
-        # absorbed above and strips zero-cost same-week `s == r == 1` no-op pairs.
+        # absorbed above and gives the exact transfers shown to the manager.
         fh_internal_gws = {
             gw - self.start_gw + 1
             for gw in self.free_hit_gws
@@ -2563,6 +2594,21 @@ class FPLSolver:
             curr_set = set(solution['squads'][t])
             transfers_in_by_t[t] = [p for p in players if p in curr_set and p not in prev_set]
             transfers_out_by_t[t] = [p for p in players if p in prev_set and p not in curr_set]
+
+        if 'value' in self.players.columns:
+            # Independently replay the final transfers, including folded moves.
+            # Free Hits have no permanent transfers; their cash is reported separately.
+            price = dict(zip(self.players['element'], self.players['value']))
+            sale = self.sale_prices()
+            cash = self.opening_bank()
+            for t in gameweeks:
+                for p in transfers_out_by_t[t]:
+                    cash += sale[p]
+                    sale[p] = price[p]
+                cash -= sum(price[p] for p in transfers_in_by_t[t])
+                if cash < -1e-6:
+                    raise ValueError(f"Unaffordable transfer plan in GW{self.start_gw + t - 1}")
+                solution['bank'][t] = round(cash)
 
         honest_available = {}
         honest_paid = {}
@@ -2675,6 +2721,9 @@ class FPLSolver:
 
         for t_wc in wc_gws:
             pre_wc_squad = set(self.initial_squad or []) if t_wc == 1 else set(squads[t_wc - 1])
+            originals = set(self.initial_squad or [])
+            for m in range(1, t_wc):
+                originals.intersection_update(squads[m])
             for t in range(t_wc + 1, self.T + 1):
                 if t in wc_gws:
                     break
@@ -2714,13 +2763,16 @@ class FPLSolver:
                 # Absorb cash-releasing moves first so the freed bank can fund
                 # slight bench upgrades in the same or later gameweeks.
                 bench_outs.sort(
-                    key=lambda p: sell_price.get(p, 0.0) if p in pre_wc_squad else buy_price.get(p, 0.0),
+                    key=lambda p: sell_price[p] if p in originals else buy_price[p],
                     reverse=True,
                 )
                 used_ins = set()
                 for p_out in bench_outs:
                     pos = pos_map.get(p_out)
-                    out_val = sell_price.get(p_out, 0.0) if p_out in pre_wc_squad else buy_price.get(p_out, 0.0)
+                    out_val = sell_price[p_out] if p_out in originals else buy_price[p_out]
+                    if out_val < buy_price[p_out] and any(t_wc < m < t for m in fh_internal_gws):
+                        # An earlier sale could remove a discount the intervening FH needs.
+                        continue
                     candidates = [
                         p_in for p_in in ins_t
                         if p_in not in used_ins
@@ -2738,11 +2790,8 @@ class FPLSolver:
                     )
                     for p_in in candidates:
                         delta_before = out_val - buy_price.get(p_in, 0.0)
-                        delta_after = (
-                            (buy_price.get(p_out, 0.0) - sell_price.get(p_out, 0.0))
-                            if p_out not in pre_wc_squad
-                            else 0.0
-                        )
+                        # From t onward the same players have been sold/bought
+                        # and the bank is identical, including for repurchases.
                         if any(
                             banks.get(m) is not None and banks[m] + delta_before < -1e-6
                             for m in range(t_wc, t)
@@ -2777,10 +2826,6 @@ class FPLSolver:
                                 absorbed_by_gw.setdefault(m, []).append(p_in)
                             if banks.get(m) is not None:
                                 banks[m] = round(banks[m] + delta_before)
-                        if delta_after:
-                            for m in range(t, self.T + 1):
-                                if banks.get(m) is not None:
-                                    banks[m] = round(banks[m] + delta_after)
                         break
 
         # If an absorbed player on the bench in week `m` has higher expected points than

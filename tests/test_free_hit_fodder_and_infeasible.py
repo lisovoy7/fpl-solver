@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 
 import api_server as A  # noqa: E402
 from fpl.free_hit import (  # noqa: E402
+    FreeHitPlans,
     build_free_hit_bench_fodder_df,
     calculate_optimal_free_hit_squad,
     needs_main_pool_bench_fodder,
@@ -132,6 +133,50 @@ def _make_gw17_frames():
     watchlist = [p[0] for p in starters] + [p[0] for p in regular_subs]
     forced_lineup = [(p[0], [17]) for p in starters]
     return predictions_df, gw_data_df, watchlist, forced_lineup, bootstrap
+
+
+def test_free_hit_charges_only_foregone_sales_in_both_pools() -> None:
+    predictions, prices, watchlist, starters, bootstrap = _make_gw17_frames()
+    market = int(prices["value"].sum())
+    for budget, expected_keeper in [(market - 5, 501), (market - 11, 497)]:
+        plan = calculate_optimal_free_hit_squad(
+            17, budget, predictions, prices, watchlist,
+            forced_lineup_players=starters,
+            bench_fodder_df=build_free_hit_bench_fodder_df(bootstrap),
+            selling_discounts={411: 5},
+        )
+        assert plan["status"] == "Optimal"
+        assert expected_keeper in plan["squad"]
+        assert plan["unused_budget"] == 0
+        assert plan["squad_cost"] == budget
+        assert next(p["cost"] for p in plan["squad_details"]["FWD"] if p["element"] == 411) == 158
+    assert prices["value"].sum() == market
+
+
+def test_future_free_hit_reprices_before_scoring_without_cross_plan_leakage() -> None:
+    predictions, prices, squad, starters, bootstrap = _make_gw17_frames()
+    plans = FreeHitPlans(
+        14, 4, {411: 5, 115: 1}, blocked_gws=[14, 15, 16],
+        budget=int(prices["value"].sum()) - 5,
+        predictions_df=predictions, gw_data_df=prices, watchlist_players=squad,
+        forced_lineup_players=starters, bench_fodder_df=build_free_hit_bench_fodder_df(bootstrap),
+    )
+
+    def after_sale(pid: int) -> dict:
+        # Back in the permanent squad before the FH, but no longer original.
+        solution = {"squads": {1: squad, 2: set(squad) - {pid}, 3: squad}}
+        result = plans.for_solution(solution, [17])
+        assert result is not None
+        return result[17]
+
+    assert after_sale(115)["unused_budget"] == 0
+    assert not plans.cache  # The winner still fits exactly.
+    cheaper = after_sale(411)
+    assert 497 in cheaper["squad"] and 501 not in cheaper["squad"]
+    assert cheaper["unused_budget"] == 2
+    assert after_sale(411) == cheaper and len(plans.cache) == 1
+    assert after_sale(0)["unused_budget"] == 1
+    assert 501 in plans.initial[17]["squad"]
 
 
 def test_pass_1_used_when_regular_starters_fit_budget():

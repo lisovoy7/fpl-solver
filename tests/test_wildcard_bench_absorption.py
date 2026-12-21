@@ -196,7 +196,29 @@ def test_does_not_absorb_when_incoming_is_suspended_or_breaks_club_limit() -> No
     assert 411 in solution["squads"][2] and 379 not in solution["squads"][2]
 
 
+def test_discounted_bench_sale_does_not_jump_a_free_hit() -> None:
+    solver = _make_base_solver()
+    solver.free_hit_gws = [15]
+    starters = [109, 4, 60, 115, 334, 598, 45, 68, 124, 79, 166]
+    solution = {
+        "objective_value": 240.0,
+        "lineups": {
+            t: {"starters": starters.copy(), "bench": [40 if t < 4 else 480, 366, 411, 467]}
+            for t in range(1, 5)
+        },
+        "captains": {t: 334 for t in range(1, 5)},
+        "bank": {1: 2, 2: 2, 3: 2, 4: 3},
+    }
+    solution["squads"] = {t: starters + row["bench"] for t, row in solution["lineups"].items()}
+    solver._absorb_wildcard_bench_transfers(solution)
+    # Selling Rogers two weeks early releases cash but loses his £0.4m
+    # discount for the temporary GW15 squad.
+    assert all(40 in solution["squads"][t] for t in (2, 3))
+    assert solution["bank"] == {1: 2, 2: 2, 3: 2, 4: 3}
+
+
 if __name__ == "__main__":
+    test_discounted_bench_sale_does_not_jump_a_free_hit()
     test_absorbs_gw15_and_gw16_bench_transfers_into_gw14_wildcard()
     test_does_not_absorb_when_unaffordable_on_wildcard()
     test_does_not_absorb_when_incoming_is_suspended_or_breaks_club_limit()
