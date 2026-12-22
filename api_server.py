@@ -167,8 +167,11 @@ def _get_static_csvs() -> Tuple[pd.DataFrame, pd.DataFrame]:
     return _STATIC_CONFIG_CACHE["multipliers"], _STATIC_CONFIG_CACHE["team_tiers"]
 
 
+GW_DATA_STALE_RETRY_SECONDS = 300
+
+
 def _get_gw_data(bootstrap: dict) -> pd.DataFrame:
-    """Return cached gw_data, or Supabase's daily-synced copy, or fetch fresh from FPL API."""
+    """Return cached gw_data, or Supabase's daily-synced copy (live FPL only when Supabase is unconfigured)."""
     age_hours = (time.time() - _gw_data_cache["fetched_at"]) / 3600
     if _gw_data_cache["data"] is not None and age_hours < GW_DATA_MAX_AGE_HOURS:
         logger.info("Using cached gw_data (%.1f hours old)", age_hours)
@@ -180,18 +183,34 @@ def _get_gw_data(bootstrap: dict) -> pd.DataFrame:
             logger.info("Using cached gw_data (%.1f hours old)", age_hours)
             return _gw_data_cache["data"]
 
-        fast_sb = _use_fast_http_supabase()
-        gw_data = api.fetch_gameweek_data_from_supabase(
-            _supabase,
-            bootstrap,
-            supabase_url=_SUPABASE_URL if fast_sb else "",
-            supabase_key=_SUPABASE_KEY if fast_sb else "",
-        )
-        if gw_data is not None:
-            logger.info("Using gw_data from Supabase: %d rows", len(gw_data))
-        else:
-            logger.info("Fetching gameweek data from FPL API (this may take a few minutes)...")
+        if _supabase is None:
+            logger.info("Fetching gameweek data from FPL API (no Supabase configured)...")
             gw_data = api.fetch_gameweek_data(bootstrap)
+        else:
+            fast_sb = _use_fast_http_supabase()
+            try:
+                gw_data = api.fetch_gameweek_data_from_supabase(
+                    _supabase,
+                    bootstrap,
+                    supabase_url=_SUPABASE_URL if fast_sb else "",
+                    supabase_key=_SUPABASE_KEY if fast_sb else "",
+                )
+            except Exception:
+                if _gw_data_cache["data"] is not None:
+                    logger.warning(
+                        "Supabase gw_data refresh failed; keeping cached copy (%.1f hours old) and retrying in %ds",
+                        age_hours,
+                        GW_DATA_STALE_RETRY_SECONDS,
+                        exc_info=True,
+                    )
+                    _gw_data_cache["fetched_at"] = (
+                        time.time() - (GW_DATA_MAX_AGE_HOURS * 3600) + GW_DATA_STALE_RETRY_SECONDS
+                    )
+                    return _gw_data_cache["data"]
+                raise
+            if gw_data is None:
+                raise RuntimeError("Supabase gw_data loader returned None despite active client")
+            logger.info("Using gw_data from Supabase: %d rows", len(gw_data))
 
         _gw_data_cache["data"] = gw_data
         _gw_data_cache["fetched_at"] = time.time()
@@ -768,7 +787,11 @@ def _warm_raw_predictions_cache() -> bool:
         cols = "player_id,event,predicted_points,generated_at,through_gw"
         if _use_fast_http_supabase():
             rows = api.fetch_supabase_rows_parallel(
-                _SUPABASE_URL, _SUPABASE_KEY, "player_predictions", cols
+                _SUPABASE_URL,
+                _SUPABASE_KEY,
+                "player_predictions",
+                cols,
+                order="player_id.asc,event.asc",
             )
         else:
             rows = []
