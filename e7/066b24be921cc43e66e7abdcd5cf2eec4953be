@@ -1,0 +1,22 @@
+api_server.py
+  s_64d3dae801c56f::t_8d955ddafde020 16,28
+  s_64d3dae801c56f::t_f727f49c986d54 1635-1705
+tests/test_fpl_proxy.py
+  s_64d3dae801c56f::t_d9d94011961de2 1-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "e7066b24be921cc43e66e7abdcd5cf2eec4953be",
+  "prompts": {},
+  "sessions": {
+    "s_64d3dae801c56f": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "916f0247-edf6-4ab0-b37a-8a23880fc130",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
