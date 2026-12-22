@@ -1,0 +1,30 @@
+fpl/api.py
+  s_293bd18ee637dd::t_d8ad77556efd31 32-33
+  s_293bd18ee637dd::t_41cf739ecf710e 357,363,367
+  s_293bd18ee637dd::t_8c167e5a227c5f 272-329,338-340,342,353-355,358,360-362,364-366,368-411,420-421,423,425-427,429-447,449-450,452-470,472,474-485,487-489,492-505,508-516,520-536,551-563,568-572,574-581,588,592-597,599-606,608-669
+  s_293bd18ee637dd::t_ca36541e0ec1e3 13-14,22,25-28
+  s_293bd18ee637dd::t_a4e6568c8ff953 29
+tests/test_supabase_gw_data_reliability.py
+  s_293bd18ee637dd::t_7d9849321a33e7 217,221,229-230
+  s_293bd18ee637dd::t_25f32caaf0cc55 294,297,306
+  s_293bd18ee637dd::t_9ca84a294e1308 1-216,218-220,222-228,231-293,295-296,298-305,307-364
+api_server.py
+  s_293bd18ee637dd::t_e2dbd9f4d55064 170-172,174,186-187,189-213
+  s_293bd18ee637dd::t_98d269ae76a716 790-794
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "74cc448dfcdd50b03f42d5370bbf4a5d770364cf",
+  "prompts": {},
+  "sessions": {
+    "s_293bd18ee637dd": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "6fd7ce2f-4682-4a4d-b3f0-a000a85f8402",
+        "model": "gemini-4-carbon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
