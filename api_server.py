@@ -13,6 +13,7 @@ Endpoints:
 
 import concurrent.futures
 from contextlib import asynccontextmanager
+import hmac
 import logging
 import os
 import re
@@ -24,7 +25,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import pandas as pd
 import requests
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
@@ -166,8 +167,11 @@ def _get_static_csvs() -> Tuple[pd.DataFrame, pd.DataFrame]:
     return _STATIC_CONFIG_CACHE["multipliers"], _STATIC_CONFIG_CACHE["team_tiers"]
 
 
+GW_DATA_STALE_RETRY_SECONDS = 300
+
+
 def _get_gw_data(bootstrap: dict) -> pd.DataFrame:
-    """Return cached gw_data, or Supabase's daily-synced copy, or fetch fresh from FPL API."""
+    """Return cached gw_data, or Supabase's daily-synced copy (live FPL only when Supabase is unconfigured)."""
     age_hours = (time.time() - _gw_data_cache["fetched_at"]) / 3600
     if _gw_data_cache["data"] is not None and age_hours < GW_DATA_MAX_AGE_HOURS:
         logger.info("Using cached gw_data (%.1f hours old)", age_hours)
@@ -179,18 +183,34 @@ def _get_gw_data(bootstrap: dict) -> pd.DataFrame:
             logger.info("Using cached gw_data (%.1f hours old)", age_hours)
             return _gw_data_cache["data"]
 
-        fast_sb = _use_fast_http_supabase()
-        gw_data = api.fetch_gameweek_data_from_supabase(
-            _supabase,
-            bootstrap,
-            supabase_url=_SUPABASE_URL if fast_sb else "",
-            supabase_key=_SUPABASE_KEY if fast_sb else "",
-        )
-        if gw_data is not None:
-            logger.info("Using gw_data from Supabase: %d rows", len(gw_data))
-        else:
-            logger.info("Fetching gameweek data from FPL API (this may take a few minutes)...")
+        if _supabase is None:
+            logger.info("Fetching gameweek data from FPL API (no Supabase configured)...")
             gw_data = api.fetch_gameweek_data(bootstrap)
+        else:
+            fast_sb = _use_fast_http_supabase()
+            try:
+                gw_data = api.fetch_gameweek_data_from_supabase(
+                    _supabase,
+                    bootstrap,
+                    supabase_url=_SUPABASE_URL if fast_sb else "",
+                    supabase_key=_SUPABASE_KEY if fast_sb else "",
+                )
+            except Exception:
+                if _gw_data_cache["data"] is not None:
+                    logger.warning(
+                        "Supabase gw_data refresh failed; keeping cached copy (%.1f hours old) and retrying in %ds",
+                        age_hours,
+                        GW_DATA_STALE_RETRY_SECONDS,
+                        exc_info=True,
+                    )
+                    _gw_data_cache["fetched_at"] = (
+                        time.time() - (GW_DATA_MAX_AGE_HOURS * 3600) + GW_DATA_STALE_RETRY_SECONDS
+                    )
+                    return _gw_data_cache["data"]
+                raise
+            if gw_data is None:
+                raise RuntimeError("Supabase gw_data loader returned None despite active client")
+            logger.info("Using gw_data from Supabase: %d rows", len(gw_data))
 
         _gw_data_cache["data"] = gw_data
         _gw_data_cache["fetched_at"] = time.time()
@@ -767,7 +787,11 @@ def _warm_raw_predictions_cache() -> bool:
         cols = "player_id,event,predicted_points,generated_at,through_gw"
         if _use_fast_http_supabase():
             rows = api.fetch_supabase_rows_parallel(
-                _SUPABASE_URL, _SUPABASE_KEY, "player_predictions", cols
+                _SUPABASE_URL,
+                _SUPABASE_KEY,
+                "player_predictions",
+                cols,
+                order="player_id.asc,event.asc",
             )
         else:
             rows = []
@@ -1629,6 +1653,77 @@ def _format_solution(
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "service": "fpl-solver"}
+
+
+_FPL_PROXY_BASE = "https://fantasy.premierleague.com/api/"
+_FPL_PROXY_PATH_RE = re.compile(r"^[a-zA-Z0-9/_-]+(?:\?[a-zA-Z0-9_=&%.,+-]*)?$")
+_FPL_PROXY_TIMEOUT_SECONDS = 15.0
+_FPL_PROXY_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
+_FPL_PROXY_SESSION = requests.Session()
+_FPL_PROXY_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=64)
+_FPL_PROXY_SESSION.mount("https://", _FPL_PROXY_ADAPTER)
+
+
+def _validate_fpl_proxy_path(raw_path: str) -> str:
+    """Validate and normalise a relative path under fantasy.premierleague.com/api/."""
+    clean = raw_path.strip().lstrip("/")
+    if not clean or ".." in clean or "://" in clean or "\\" in clean or "@" in clean:
+        raise HTTPException(status_code=400, detail="Invalid FPL API path")
+    if not _FPL_PROXY_PATH_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid FPL API path")
+    return clean
+
+
+def _check_proxy_auth(authorization: Optional[str]) -> None:
+    expected = f"Bearer {_CRON_SECRET}" if _CRON_SECRET else ""
+    if not expected or not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _fetch_fpl_upstream(clean_path: str) -> Tuple[int, bytes, str]:
+    url = f"{_FPL_PROXY_BASE}{clean_path}"
+    resp = _FPL_PROXY_SESSION.get(
+        url,
+        headers=_FPL_PROXY_HEADERS,
+        timeout=_FPL_PROXY_TIMEOUT_SECONDS,
+    )
+    content_type = resp.headers.get("content-type", "application/json")
+    media_type = content_type.split(";", 1)[0].strip() or "application/json"
+    return resp.status_code, resp.content, media_type
+
+
+@app.get("/api/fpl-proxy")
+async def fpl_proxy(
+    path: str = Query(..., description="Relative path under fantasy.premierleague.com/api/"),
+    authorization: Optional[str] = Header(default=None),
+) -> Response:
+    """
+    Authenticated pass-through for public FPL API endpoints.
+
+    Vercel's EU AWS egress IPs (fra1/cdg1) are intermittently 403-blocked by FPL's CDN;
+    GCP Cloud Run (`fpl-squad` / `fpl-solver`) reaches FPL cleanly and acts as the
+    automatic fallback for fpl-lad's server-side FPL fetcher.
+    """
+    _check_proxy_auth(authorization)
+    clean_path = _validate_fpl_proxy_path(path)
+    try:
+        status_code, body, media_type = await run_in_threadpool(_fetch_fpl_upstream, clean_path)
+    except requests.RequestException as exc:
+        logger.warning("fpl-proxy upstream error for %s: %s", clean_path, exc)
+        raise HTTPException(status_code=502, detail="Upstream FPL request failed") from exc
+
+    return Response(
+        content=body,
+        status_code=status_code,
+        media_type=media_type,
+        headers={"X-Fpl-Proxy-Upstream-Status": str(status_code)},
+    )
 
 
 def _last_known_gw(started_event: Optional[int], bootstrap_data: dict) -> Optional[int]:

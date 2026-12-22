@@ -10,6 +10,8 @@ import concurrent.futures
 import json
 import logging
 import math
+import random
+import ssl
 import threading
 import time
 from datetime import datetime, timezone
@@ -17,9 +19,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
 import urllib3
 
+try:
+    import httpx as _httpx
+except ImportError:  # pragma: no cover - optional when running standalone CLI without supabase
+    _httpx = None  # type: ignore[assignment]
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+_ORIG_REQUESTS_GET = requests.get
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +269,64 @@ def fetch_gameweek_data(bootstrap_data: Optional[Dict] = None) -> pd.DataFrame:
     return pd.DataFrame(all_rows)
 
 
+_RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def _is_cert_verify_error(exc: BaseException) -> bool:
+    """Return True when an SSL failure is due to local certificate verification (e.g. corporate CA)."""
+    seen: set[int] = set()
+    stack: List[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(cur):
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
+
+
+def _retry_backoff_seconds(attempt: int) -> float:
+    """Bounded exponential backoff with jitter for transient Supabase read retries."""
+    return min(4.0, 0.25 * (2 ** attempt)) + random.uniform(0.0, 0.15)
+
+
+def _is_transient_client_error(exc: Exception) -> bool:
+    """Return True for transient network/5xx/429 errors from supabase-py / httpx / postgrest."""
+    if isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLError)):
+        return True
+    if _httpx is not None and isinstance(exc, _httpx.TransportError):
+        return True
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    try:
+        if code is not None and int(code) in _RETRYABLE_HTTP_STATUSES:
+            return True
+    except (TypeError, ValueError):
+        pass
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "remote end closed connection",
+            "connectionterminated",
+            "connection reset",
+            "unexpected_eof_while_reading",
+            "server disconnected",
+            "timed out",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+        )
+    )
+
+
 def _supabase_get_page_http1(
     base_url: str,
     api_key: str,
@@ -267,8 +335,11 @@ def _supabase_get_page_http1(
     start: int,
     end: int,
     want_count: bool = False,
+    order: str = "",
+    session: Optional[requests.Session] = None,
+    max_attempts: int = 4,
 ) -> Tuple[List[Dict], Optional[int]]:
-    """Fetch one PostgREST page over an independent HTTP/1.1 connection."""
+    """Fetch one PostgREST page over HTTP/1.1 with bounded retries on transient errors."""
     url = f"{base_url.rstrip('/')}/rest/v1/{table}"
     headers = {
         "apikey": api_key,
@@ -279,22 +350,65 @@ def _supabase_get_page_http1(
     }
     if want_count:
         headers["Prefer"] = "count=exact"
-    params = {"select": columns}
+    params: Dict[str, str] = {"select": columns}
+    if order:
+        params["order"] = order
 
-    try:
-        resp = requests.get(url, headers=headers, params=params, timeout=15)
-    except requests.exceptions.SSLError:
-        resp = requests.get(url, headers=headers, params=params, verify=False, timeout=15)
-    resp.raise_for_status()
+    get_fn = session.get if (session is not None and requests.get is _ORIG_REQUESTS_GET) else requests.get
+    verify_tls = True
 
-    total: Optional[int] = None
-    content_range = resp.headers.get("Content-Range", "")
-    if "/" in content_range:
-        tail = content_range.split("/", 1)[1].strip()
-        if tail.isdigit():
-            total = int(tail)
-    data = resp.json()
-    return (data if isinstance(data, list) else []), total
+    for attempt in range(max_attempts):
+        try:
+            try:
+                resp = get_fn(url, headers=headers, params=params, verify=verify_tls, timeout=15)
+            except requests.exceptions.SSLError as ssl_exc:
+                if verify_tls and _is_cert_verify_error(ssl_exc):
+                    verify_tls = False
+                    resp = get_fn(url, headers=headers, params=params, verify=False, timeout=15)
+                else:
+                    raise
+
+            if resp.status_code == 416 and start > 0:
+                return [], None
+
+            if resp.status_code in _RETRYABLE_HTTP_STATUSES:
+                if attempt + 1 >= max_attempts:
+                    resp.raise_for_status()
+                delay = _retry_backoff_seconds(attempt)
+                logger.warning(
+                    "Supabase HTTP/1.1 read %s [%d-%d] returned HTTP %d (attempt %d/%d); retrying in %.2fs",
+                    table, start, end, resp.status_code, attempt + 1, max_attempts, delay,
+                )
+                time.sleep(delay)
+                continue
+
+            resp.raise_for_status()
+
+            total: Optional[int] = None
+            content_range = resp.headers.get("Content-Range", "")
+            if "/" in content_range:
+                tail = content_range.split("/", 1)[1].strip()
+                if tail.isdigit():
+                    total = int(tail)
+            data = resp.json()
+            return (data if isinstance(data, list) else []), total
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.SSLError,
+            requests.exceptions.JSONDecodeError,
+        ) as exc:
+            if attempt + 1 >= max_attempts:
+                raise
+            delay = _retry_backoff_seconds(attempt)
+            logger.warning(
+                "Supabase HTTP/1.1 read %s [%d-%d] failed (attempt %d/%d): %s; retrying in %.2fs",
+                table, start, end, attempt + 1, max_attempts, exc, delay,
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(f"Exhausted {max_attempts} attempts reading {table} [{start}-{end}]")
 
 
 def fetch_supabase_rows_parallel(
@@ -303,57 +417,123 @@ def fetch_supabase_rows_parallel(
     table: str,
     columns: str = "*",
     page_size: int = 1000,
-    max_workers: int = 8,
+    max_workers: int = 4,
+    order: str = "",
 ) -> List[Dict]:
-    """Fetch all rows from a Supabase table using parallel HTTP/1.1 range requests.
+    """Fetch all rows from a Supabase table using pooled HTTP/1.1 range requests.
 
-    Avoids sharing `supabase-py`'s single multiplexed HTTP/2 connection across
-    threads (which causes `ConnectionTerminated` under parallel load) while
-    collapsing 10+ sequential 1,000-row pages from ~18s down to ~0.4s.
+    Uses a bounded HTTP/1.1 keep-alive connection pool (default 4 sockets) with
+    explicit row ordering and per-page retries — avoiding `supabase-py`'s single
+    multiplexed HTTP/2 connection while preventing cold-start TLS socket bursts.
     """
-    batch0, total = _supabase_get_page_http1(
-        supabase_url, supabase_key, table, columns, 0, page_size - 1, want_count=True
-    )
-    if len(batch0) < page_size:
-        return batch0
+    pool_size = max(1, max_workers)
+    with requests.Session() as session:
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
 
-    if total is not None and total > page_size:
-        offsets = list(range(page_size, total, page_size))
+        batch0, total = _supabase_get_page_http1(
+            supabase_url,
+            supabase_key,
+            table,
+            columns,
+            0,
+            page_size - 1,
+            want_count=True,
+            order=order,
+            session=session,
+        )
+        if len(batch0) < page_size:
+            return batch0
 
-        def _fetch_offset(off: int) -> Tuple[int, List[Dict]]:
-            chunk, _ = _supabase_get_page_http1(
-                supabase_url, supabase_key, table, columns, off, off + page_size - 1
-            )
-            return off, chunk
+        if total is not None and total > page_size:
+            offsets = list(range(page_size, total, page_size))
 
+            def _fetch_offset(off: int) -> Tuple[int, List[Dict]]:
+                chunk, _ = _supabase_get_page_http1(
+                    supabase_url,
+                    supabase_key,
+                    table,
+                    columns,
+                    off,
+                    off + page_size - 1,
+                    order=order,
+                    session=session,
+                )
+                return off, chunk
+
+            rows = list(batch0)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(pool_size, len(offsets))) as pool:
+                pages = sorted(pool.map(_fetch_offset, offsets), key=lambda item: item[0])
+            for _, chunk in pages:
+                rows.extend(chunk)
+            return rows
+
+        # Fallback if PostgREST did not report a total count
         rows = list(batch0)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(offsets))) as pool:
-            pages = sorted(pool.map(_fetch_offset, offsets), key=lambda item: item[0])
-        for _, chunk in pages:
+        start = page_size
+        while True:
+            chunk, _ = _supabase_get_page_http1(
+                supabase_url,
+                supabase_key,
+                table,
+                columns,
+                start,
+                start + page_size - 1,
+                order=order,
+                session=session,
+            )
             rows.extend(chunk)
+            if len(chunk) < page_size:
+                break
+            start += page_size
         return rows
 
-    # Fallback if PostgREST did not report a total count
-    rows = list(batch0)
-    start = page_size
-    while True:
-        chunk, _ = _supabase_get_page_http1(
-            supabase_url, supabase_key, table, columns, start, start + page_size - 1
-        )
-        rows.extend(chunk)
-        if len(chunk) < page_size:
-            break
-        start += page_size
-    return rows
+
+def _apply_query_order(query: Any, order: str) -> Any:
+    """Apply PostgREST order spec (e.g. 'id.asc' or 'player_id.asc,event.asc') to a supabase-py query."""
+    if not order or not hasattr(query, "order"):
+        return query
+    for clause in order.split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        parts = clause.split(".")
+        col = parts[0].strip()
+        desc = len(parts) > 1 and parts[1].strip().lower() == "desc"
+        query = query.order(col, desc=desc)
+    return query
 
 
-def _fetch_all_rows(supabase_client: Any, table: str, columns: str = "*", page_size: int = 1000) -> List[Dict]:
-    """Paginate through a Supabase table — PostgREST caps a single response at ~1000 rows."""
+def _fetch_all_rows(
+    supabase_client: Any,
+    table: str,
+    columns: str = "*",
+    page_size: int = 1000,
+    order: str = "",
+    max_attempts: int = 3,
+) -> List[Dict]:
+    """Paginate sequentially through a Supabase table with retries on transient errors."""
     rows: List[Dict] = []
     start = 0
     while True:
-        resp = supabase_client.table(table).select(columns).range(start, start + page_size - 1).execute()
-        batch = resp.data or []
+        batch: List[Dict] = []
+        for attempt in range(max_attempts):
+            try:
+                query = supabase_client.table(table).select(columns)
+                query = _apply_query_order(query, order)
+                resp = query.range(start, start + page_size - 1).execute()
+                batch = resp.data or []
+                break
+            except Exception as exc:
+                if attempt + 1 >= max_attempts or not _is_transient_client_error(exc):
+                    raise
+                delay = _retry_backoff_seconds(attempt)
+                logger.warning(
+                    "Sequential Supabase read %s [%d-%d] failed (attempt %d/%d): %s; retrying in %.2fs",
+                    table, start, start + page_size - 1, attempt + 1, max_attempts, exc, delay,
+                )
+                time.sleep(delay)
         rows.extend(batch)
         if len(batch) < page_size:
             break
@@ -368,110 +548,125 @@ def fetch_gameweek_data_from_supabase(
     supabase_key: str = "",
 ) -> Optional[pd.DataFrame]:
     """
-    Read the same per-player-per-fixture history that fetch_gameweek_data()
-    fetches (~700-800 element-summary API calls), from Supabase instead —
-    fpl-lad's daily cron already syncs player_gw_history there.
+    Read per-player-per-fixture history (including `was_unavailable`) from Supabase.
 
-    Supabase is the source of truth for this data. There is deliberately NO
-    freshness check: an age cutoff used to send a whole request down the 15-minute
-    element-summary path on the strength of one timestamp, which is both the slow
-    path this function exists to avoid and a silent switch between two data
-    sources mid-season. If the sync is behind, the fix belongs in the sync — a
-    solve should not quietly re-fetch the league one player at a time.
+    Supabase is the sole source of truth whenever configured: FPL's live
+    element-summary API does not carry historical pre-match injury flags
+    (`was_unavailable`), so falling back to live FPL on a transient database
+    error silently misclassifies injured returnees as dropped starters.
 
-    Returns None (caller falls back to fetch_gameweek_data()) only when there is
-    genuinely nothing to read: no Supabase client, an empty table, or a failed
-    read.
-
-    Nothing about fpl-solver's CLI behaviour depends on this — run.py does not
-    call it.
+    Returns:
+      - `None` ONLY when `supabase_client is None` (standalone local CLI mode).
+      - An empty `pd.DataFrame()` when `player_gw_history` legitimately has 0 rows
+        (e.g. pre-season before GW1).
+      - Raises on database failure if both pooled parallel HTTP/1.1 reads and
+        sequential Supabase fallback reads fail after retries.
     """
     if supabase_client is None:
         return None
 
-    try:
-        if supabase_url and supabase_key:
+    gw_history: Optional[List[Dict]] = None
+    fixtures: Optional[List[Dict]] = None
+
+    if supabase_url and supabase_key:
+        try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                fut_hist = pool.submit(fetch_supabase_rows_parallel, supabase_url, supabase_key, "player_gw_history", "*")
+                fut_hist = pool.submit(
+                    fetch_supabase_rows_parallel,
+                    supabase_url,
+                    supabase_key,
+                    "player_gw_history",
+                    "*",
+                    order="id.asc",
+                )
                 fut_fix = pool.submit(
                     fetch_supabase_rows_parallel,
                     supabase_url,
                     supabase_key,
                     "fixtures",
                     "id,team_h,team_a,kickoff_time",
+                    order="id.asc",
                 )
                 gw_history = fut_hist.result()
                 fixtures = fut_fix.result()
-        else:
-            gw_history = _fetch_all_rows(supabase_client, "player_gw_history")
-            if not gw_history:
-                return None
-            fixtures = _fetch_all_rows(supabase_client, "fixtures", columns="id,team_h,team_a,kickoff_time")
+        except Exception as exc:
+            logger.warning(
+                "Parallel Supabase gw_data read failed (%s) — falling back to sequential Supabase read",
+                exc,
+                exc_info=True,
+            )
 
-        if not gw_history:
-            return None
+    if gw_history is None or fixtures is None:
+        gw_history = _fetch_all_rows(supabase_client, "player_gw_history", order="id.asc")
+        fixtures = _fetch_all_rows(
+            supabase_client,
+            "fixtures",
+            columns="id,team_h,team_a,kickoff_time",
+            order="id.asc",
+        )
 
-        fixtures_by_id = {f["id"]: f for f in fixtures}
+    if not gw_history:
+        logger.info("Loaded gw_data from Supabase: 0 rows (player_gw_history is empty)")
+        return pd.DataFrame()
 
-        data = bootstrap_data or fetch_bootstrap_data()
-        elements = {e["id"]: e for e in data.get("elements", [])}
+    fixtures_by_id = {f["id"]: f for f in fixtures}
 
-        rows: List[Dict[str, Any]] = []
-        for h in gw_history:
-            pid = h["player_id"]
-            player = elements.get(pid)
-            fixture = fixtures_by_id.get(h["fixture"])
-            if player is None or fixture is None:
-                continue
+    data = bootstrap_data or fetch_bootstrap_data()
+    elements = {e["id"]: e for e in data.get("elements", [])}
 
-            player_team = player.get("team")
-            was_home = fixture["team_h"] == player_team
-            opponent_team = fixture["team_a"] if was_home else fixture["team_h"]
-            name = f"{player.get('first_name', '')} {player.get('second_name', '')}".strip()
-            pos = POSITION_MAP.get(int(player.get("element_type", 1)), "UNKNOWN")
+    rows: List[Dict[str, Any]] = []
+    for h in gw_history:
+        pid = h["player_id"]
+        player = elements.get(pid)
+        fixture = fixtures_by_id.get(h["fixture"])
+        if player is None or fixture is None:
+            continue
 
-            rows.append({
-                "name": name,
-                "position": pos,
-                "element": int(pid),
-                "assists": h.get("assists", 0),
-                "bonus": h.get("bonus", 0),
-                "clean_sheets": h.get("clean_sheets", 0),
-                "defensive_contribution": h.get("defensive_contribution", 0),
-                "expected_assists": h.get("expected_assists", 0),
-                "expected_goals": h.get("expected_goals", 0),
-                "expected_goals_conceded": h.get("expected_goals_conceded", 0),
-                "fixture": h.get("fixture", 0),
-                "goals_conceded": h.get("goals_conceded", 0),
-                "goals_scored": h.get("goals_scored", 0),
-                "kickoff_time": fixture.get("kickoff_time", ""),
-                "minutes": h.get("minutes", 0),
-                "opponent_team": opponent_team,
-                "own_goals": h.get("own_goals", 0),
-                "penalties_missed": h.get("penalties_missed", 0),
-                "penalties_saved": h.get("penalties_saved", 0),
-                "red_cards": h.get("red_cards", 0),
-                "round": h.get("round", 0),
-                "GW": h.get("round", 0),
-                "saves": h.get("saves", 0),
-                "starts": h.get("starts", 0),
-                "total_points": h.get("total_points", 0),
-                "transfers_in": h.get("transfers_in", 0),
-                "transfers_out": h.get("transfers_out", 0),
-                "value": h.get("value", 0),
-                "was_home": was_home,
-                "was_unavailable": bool(h.get("was_unavailable", False)),
-                "yellow_cards": h.get("yellow_cards", 0),
-            })
+        player_team = player.get("team")
+        was_home = fixture["team_h"] == player_team
+        opponent_team = fixture["team_a"] if was_home else fixture["team_h"]
+        name = f"{player.get('first_name', '')} {player.get('second_name', '')}".strip()
+        pos = POSITION_MAP.get(int(player.get("element_type", 1)), "UNKNOWN")
 
-        df = pd.DataFrame(rows)
-        if not df.empty and "kickoff_time" in df.columns:
-            df["_kickoff_ts"] = pd.to_datetime(df["kickoff_time"], errors="coerce", utc=True)
-        logger.info("Loaded gw_data from Supabase: %d rows", len(df))
-        return df
-    except Exception:
-        logger.exception("Supabase gw_data read-through failed — falling back to live fetch")
-        return None
+        rows.append({
+            "name": name,
+            "position": pos,
+            "element": int(pid),
+            "assists": h.get("assists", 0),
+            "bonus": h.get("bonus", 0),
+            "clean_sheets": h.get("clean_sheets", 0),
+            "defensive_contribution": h.get("defensive_contribution", 0),
+            "expected_assists": h.get("expected_assists", 0),
+            "expected_goals": h.get("expected_goals", 0),
+            "expected_goals_conceded": h.get("expected_goals_conceded", 0),
+            "fixture": h.get("fixture", 0),
+            "goals_conceded": h.get("goals_conceded", 0),
+            "goals_scored": h.get("goals_scored", 0),
+            "kickoff_time": fixture.get("kickoff_time", ""),
+            "minutes": h.get("minutes", 0),
+            "opponent_team": opponent_team,
+            "own_goals": h.get("own_goals", 0),
+            "penalties_missed": h.get("penalties_missed", 0),
+            "penalties_saved": h.get("penalties_saved", 0),
+            "red_cards": h.get("red_cards", 0),
+            "round": h.get("round", 0),
+            "GW": h.get("round", 0),
+            "saves": h.get("saves", 0),
+            "starts": h.get("starts", 0),
+            "total_points": h.get("total_points", 0),
+            "transfers_in": h.get("transfers_in", 0),
+            "transfers_out": h.get("transfers_out", 0),
+            "value": h.get("value", 0),
+            "was_home": was_home,
+            "was_unavailable": bool(h.get("was_unavailable", False)),
+            "yellow_cards": h.get("yellow_cards", 0),
+        })
+
+    df = pd.DataFrame(rows)
+    if not df.empty and "kickoff_time" in df.columns:
+        df["_kickoff_ts"] = pd.to_datetime(df["kickoff_time"], errors="coerce", utc=True)
+    logger.info("Loaded gw_data from Supabase: %d rows", len(df))
+    return df
 
 
 def player_club_map(bootstrap_data: Dict) -> Dict[int, int]:
