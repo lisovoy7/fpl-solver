@@ -13,6 +13,7 @@ Endpoints:
 
 import concurrent.futures
 from contextlib import asynccontextmanager
+import hmac
 import logging
 import os
 import re
@@ -24,7 +25,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import pandas as pd
 import requests
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
@@ -1629,6 +1630,77 @@ def _format_solution(
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "service": "fpl-solver"}
+
+
+_FPL_PROXY_BASE = "https://fantasy.premierleague.com/api/"
+_FPL_PROXY_PATH_RE = re.compile(r"^[a-zA-Z0-9/_-]+(?:\?[a-zA-Z0-9_=&%.,+-]*)?$")
+_FPL_PROXY_TIMEOUT_SECONDS = 15.0
+_FPL_PROXY_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
+_FPL_PROXY_SESSION = requests.Session()
+_FPL_PROXY_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=64)
+_FPL_PROXY_SESSION.mount("https://", _FPL_PROXY_ADAPTER)
+
+
+def _validate_fpl_proxy_path(raw_path: str) -> str:
+    """Validate and normalise a relative path under fantasy.premierleague.com/api/."""
+    clean = raw_path.strip().lstrip("/")
+    if not clean or ".." in clean or "://" in clean or "\\" in clean or "@" in clean:
+        raise HTTPException(status_code=400, detail="Invalid FPL API path")
+    if not _FPL_PROXY_PATH_RE.match(clean):
+        raise HTTPException(status_code=400, detail="Invalid FPL API path")
+    return clean
+
+
+def _check_proxy_auth(authorization: Optional[str]) -> None:
+    expected = f"Bearer {_CRON_SECRET}" if _CRON_SECRET else ""
+    if not expected or not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _fetch_fpl_upstream(clean_path: str) -> Tuple[int, bytes, str]:
+    url = f"{_FPL_PROXY_BASE}{clean_path}"
+    resp = _FPL_PROXY_SESSION.get(
+        url,
+        headers=_FPL_PROXY_HEADERS,
+        timeout=_FPL_PROXY_TIMEOUT_SECONDS,
+    )
+    content_type = resp.headers.get("content-type", "application/json")
+    media_type = content_type.split(";", 1)[0].strip() or "application/json"
+    return resp.status_code, resp.content, media_type
+
+
+@app.get("/api/fpl-proxy")
+async def fpl_proxy(
+    path: str = Query(..., description="Relative path under fantasy.premierleague.com/api/"),
+    authorization: Optional[str] = Header(default=None),
+) -> Response:
+    """
+    Authenticated pass-through for public FPL API endpoints.
+
+    Vercel's EU AWS egress IPs (fra1/cdg1) are intermittently 403-blocked by FPL's CDN;
+    GCP Cloud Run (`fpl-squad` / `fpl-solver`) reaches FPL cleanly and acts as the
+    automatic fallback for fpl-lad's server-side FPL fetcher.
+    """
+    _check_proxy_auth(authorization)
+    clean_path = _validate_fpl_proxy_path(path)
+    try:
+        status_code, body, media_type = await run_in_threadpool(_fetch_fpl_upstream, clean_path)
+    except requests.RequestException as exc:
+        logger.warning("fpl-proxy upstream error for %s: %s", clean_path, exc)
+        raise HTTPException(status_code=502, detail="Upstream FPL request failed") from exc
+
+    return Response(
+        content=body,
+        status_code=status_code,
+        media_type=media_type,
+        headers={"X-Fpl-Proxy-Upstream-Status": str(status_code)},
+    )
 
 
 def _last_known_gw(started_event: Optional[int], bootstrap_data: dict) -> Optional[int]:
