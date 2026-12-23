@@ -103,6 +103,7 @@ class FPLSolver:
         non_playing_players: Optional[List[tuple]] = None,
         banned_players: Optional[List[int]] = None,
         banned_squad_players: Optional[List[tuple]] = None,
+        no_buy_players: Optional[List[int]] = None,
         free_hit_gws: Optional[List[int]] = None,
         first_gw_transfer_penalty: Optional[float] = None,
         future_gw_transfer_penalty: Optional[float] = None,
@@ -186,6 +187,7 @@ class FPLSolver:
         self.non_playing_players = non_playing_players or []
         self.banned_players = banned_players or []
         self.banned_squad_players = banned_squad_players or []
+        self.no_buy_players = no_buy_players or []
         self.free_hit_gws = free_hit_gws or []
         self.first_gw_transfer_penalty = first_gw_transfer_penalty if first_gw_transfer_penalty is not None else -1
         self.future_gw_transfer_penalty = (
@@ -934,6 +936,17 @@ class FPLSolver:
                     == self.variables['x'][(p, t - 1)] + self.variables['s'][(p, t)] - self.variables['r'][(p, t)],
                     f"Squad_Flow_{p}_{t}",
                 )
+
+        # Players that may be kept if already owned, or sold, but must NEVER be
+        # transferred in (regular transfer or Wildcard) in any gameweek. Used for
+        # already-owned players from `excluded_teams` so selling them early cannot
+        # be followed by re-buying them later.
+        no_buy_set = set(self.no_buy_players or [])
+        if no_buy_set:
+            for p in players:
+                if p in no_buy_set:
+                    for t in gameweeks:
+                        self.variables['s'][(p, t)].upBound = 0
 
         # Free Hit GWs: freeze the real squad — no transfers in or out.
         # The FH sub-problem picks an independent optimal squad for that GW.
@@ -2713,6 +2726,7 @@ class FPLSolver:
         buy_price = {int(p): float(v) for p, v in zip(self.players['element'], self.players['value'])}
         sell_price = self.sale_prices()
         banned_set = set(self.banned_players or [])
+        no_buy_set = set(self.no_buy_players or [])
         squads = solution['squads']
         lineups = solution['lineups']
         banks = solution['bank']
@@ -2778,6 +2792,7 @@ class FPLSolver:
                         if p_in not in used_ins
                         and pos_map.get(p_in) == pos
                         and p_in not in banned_set
+                        and p_in not in no_buy_set
                         and p_in not in pre_wc_squad
                         and all(p_in not in squads[m] for m in range(t_wc, t))
                         and all(p_in not in self._banned_squad_ids_for_gw(self.start_gw + m - 1) for m in range(t_wc, t))

@@ -504,9 +504,23 @@ def main() -> None:
     # dropping an owned player's x variable leaves the squad-size constraint stuck
     # at 14 of 15 and every scenario INFEASIBLE. Mirrors api_server.py exactly.
     excluded_all = overrides.get("excluded_players", [])
+    excluded_teams_set = {int(t) for t in (overrides.get("excluded_teams") or [])}
+    bootstrap_clubs = api.player_club_map(bootstrap) if excluded_teams_set else {}
+    excluded_team_players = {
+        pid for pid, cid in bootstrap_clubs.items() if cid in excluded_teams_set
+    }
+    if excluded_teams_set and "player_team_id" in predictions.columns:
+        for pid, cid in zip(predictions["element"], predictions["player_team_id"]):
+            ip = int(pid)
+            if ip not in bootstrap_clubs and pd.notna(cid) and int(cid) in excluded_teams_set:
+                excluded_team_players.add(ip)
     owned_set = set(current_squad)
     banned_owned = [p for p in excluded_all if p in owned_set]
-    must_exclude = [p for p in excluded_all if p not in owned_set]
+    no_buy_owned = [p for p in sorted(excluded_team_players) if p in owned_set and p not in set(banned_owned)]
+    must_exclude = list(dict.fromkeys(
+        [p for p in excluded_all if p not in owned_set]
+        + [p for p in sorted(excluded_team_players) if p not in owned_set]
+    ))
     min_hist_pct = solver_params.get("min_hist_pct", 0.6)
     max_hist_window = solver_params.get("max_hist_window", 6)
 
@@ -637,6 +651,7 @@ def main() -> None:
             forced_vice_captain_players=overrides.get("forced_vice_captain"),
             points_multiplier_override=overrides.get("points_multiplier"),
             non_playing_players=overrides.get("non_playing"),
+            no_buy_players=no_buy_owned,
         )
 
     # 7. Solve each scenario
@@ -667,6 +682,7 @@ def main() -> None:
         "forced_vice_captain": overrides.get("forced_vice_captain"),
         "non_playing": overrides.get("non_playing"),
         "banned_players": banned_owned,
+        "no_buy_players": no_buy_owned,
         "no_transfer_gws": overrides.get("no_transfer_gws"),
         "rolled_transfers": overrides.get("rolled_transfers"),
         "first_gw_penalty": first_gw_penalty,
