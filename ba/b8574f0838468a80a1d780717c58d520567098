@@ -1,0 +1,49 @@
+fpl/solver.py
+  s_f4ea09c421c678::t_407d7cbdd46016 2795
+  s_f4ea09c421c678::t_2c110bd627e543 2729
+  s_f4ea09c421c678::t_0111707a5f7974 190
+  s_f4ea09c421c678::t_ce497a357a01d7 940-950
+  s_f4ea09c421c678::t_999d482f19b938 106
+api_server.py
+  s_f4ea09c421c678::t_d88aaaad91e70f 2143-2148,2151
+  s_f4ea09c421c678::t_72ecfd5b76ee4a 2302
+  s_f4ea09c421c678::t_1e6b97060db8dd 624-629
+  s_f4ea09c421c678::t_52741d5960472f 1990-2013
+  s_f4ea09c421c678::t_c3e80ac0165070 2392
+run.py
+  s_f4ea09c421c678::t_7e0015df4311bd 507-516,519-523
+  s_f4ea09c421c678::t_81bc778ae1fdd0 685
+  s_f4ea09c421c678::t_317870e7127fac 654
+fpl/highs_fast.py
+  s_f4ea09c421c678::t_24e2d335786d89 439
+  s_f4ea09c421c678::t_628c67ac291a98 567,616
+fpl/config.py
+  s_f4ea09c421c678::t_22fe1b59ef2abe 123
+  s_f4ea09c421c678::t_378e1abfa43060 220
+fpl/scenario_runner.py
+  s_f4ea09c421c678::t_5995c8465c96ca 93
+tests/test_excluded_teams.py
+  s_f4ea09c421c678::t_bb2465b124be37 347
+  s_f4ea09c421c678::t_f7ff0938d26889 1-95,97-108,111-334,336-338,340-346,348-421
+  s_f4ea09c421c678::t_2d09b79ed4c682 109-110
+  s_f4ea09c421c678::t_32e65f167f0092 96
+  s_f4ea09c421c678::t_6fd3db3431b26b 335,339
+fpl/free_hit.py
+  s_f4ea09c421c678::t_3547b1cd2baad4 1173-1175,1179,1188,1191,1194-1195,1205-1209,1211-1212,1214-1221,1224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.18",
+  "base_commit_sha": "bab8574f0838468a80a1d780717c58d520567098",
+  "prompts": {},
+  "sessions": {
+    "s_f4ea09c421c678": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "c8670bdf-731c-4dae-b34a-bef8a2b694b3",
+        "model": "gemini-4-neon"
+      },
+      "human_author": "lisovoy7 <lisovoy1987@gmail.com>"
+    }
+  }
+}
