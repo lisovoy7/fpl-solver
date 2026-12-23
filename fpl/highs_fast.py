@@ -436,6 +436,7 @@ def _build_branch_warm_starts(
         if 1 <= gw - solver.start_gw + 1 <= horizon_t
     }
     no_tr_internal = {gw - solver.start_gw + 1 for gw in (solver.no_transfer_gws or [])}
+    no_buy_set: Set[int] = {int(p) for p in (getattr(solver, "no_buy_players", None) or [])}
     expected_points = getattr(solver, "expected_points", {}) or {}
 
     xp: Dict[Tuple[int, int], float] = {}
@@ -563,7 +564,7 @@ def _build_branch_warm_starts(
                         cl_out = club_map.get(p_out)
                         out_sc = sum(xp[(p_out, m)] for m in rem_w)
                         for p_in in players_by_pos[pos]:
-                            if p_in in squad_set or p_in in ever_moved:
+                            if p_in in squad_set or p_in in ever_moved or p_in in no_buy_set:
                                 continue
                             if any((p_in, m) in banned_squad_pairs for m in range(t, horizon_t + 1)):
                                 continue
@@ -612,7 +613,7 @@ def _build_branch_warm_starts(
                         cl_out = club_map.get(p_out)
                         out_sc = sum(xp[(p_out, m)] for m in rem_w)
                         for p_in in players_by_pos[pos]:
-                            if p_in in squad_set or p_in in ever_moved:
+                            if p_in in squad_set or p_in in ever_moved or p_in in no_buy_set:
                                 continue
                             if any((p_in, m) in banned_squad_pairs for m in range(t, horizon_t + 1)):
                                 continue

@@ -1170,10 +1170,13 @@ class FreeHitPlans:
 
     def __init__(
         self, start_gw: int, planning_horizon: int, selling_discounts: Dict[int, float],
-        blocked_gws: Optional[List[int]] = None, **inputs: Any,
+        blocked_gws: Optional[List[int]] = None,
+        no_buy_players: Optional[List[int]] = None,
+        **inputs: Any,
     ) -> None:
         self.start_gw = start_gw
         self.discounts = selling_discounts
+        self.no_buy_set = {int(p) for p in (no_buy_players or [])}
         self.inputs = inputs
         self.initial = calculate_free_hit_benefits_for_horizon(
             start_gw, planning_horizon, blocked_gws=blocked_gws,
@@ -1182,13 +1185,14 @@ class FreeHitPlans:
         # A recalculation is always in a later week, so the opening formation
         # pin no longer applies. `inputs` is local to this request.
         self.inputs.pop("forced_formation", None)
-        self.cache: Dict[Tuple[int, frozenset[int]], Dict] = {}
+        self.cache: Dict[Tuple[int, frozenset[int], frozenset[int]], Dict] = {}
 
     def for_solution(self, solution: dict, gws: List[int]) -> Optional[Dict[int, Dict]]:
-        """Only re-solve when lost discounts make the precomputed team too expensive.
+        """Only re-solve when lost discounts or sold no-buy players invalidate the precomputed FH squad.
 
         Losing a discount can only shrink the feasible set. If the original
-        winner still fits it remains optimal, even when its spare cash changes.
+        winner still fits and respects no-buy rules it remains optimal, even when
+        its spare cash changes.
         """
         result = {}
         for gw in gws:
@@ -1198,13 +1202,26 @@ class FreeHitPlans:
             retained = set(self.discounts)
             for t in range(1, gw - self.start_gw + 1):
                 retained.intersection_update(solution["squads"][t])
+            sold_no_buy: set[int] = set()
+            if self.no_buy_set and gw > self.start_gw:
+                entering_squad = set(solution["squads"][gw - self.start_gw])
+                sold_no_buy = self.no_buy_set - entering_squad
+            needs_no_buy_resolve = bool(sold_no_buy and any(p in sold_no_buy for p in plan["squad"]))
             lost = sum(self.discounts.get(p, 0) for p in plan["squad"] if p not in retained)
-            if lost > plan["unused_budget"]:
-                key = (gw, frozenset(retained))
+            if needs_no_buy_resolve or lost > plan["unused_budget"]:
+                key = (gw, frozenset(retained), frozenset(sold_no_buy))
                 if key not in self.cache:
+                    fh_inputs = dict(self.inputs)
+                    if sold_no_buy:
+                        fh_inputs["watchlist_players"] = [
+                            p for p in fh_inputs["watchlist_players"] if p not in sold_no_buy
+                        ]
+                        fodder = fh_inputs.get("bench_fodder_df")
+                        if fodder is not None and not fodder.empty:
+                            fh_inputs["bench_fodder_df"] = fodder[~fodder["element"].isin(sold_no_buy)]
                     self.cache[key] = calculate_optimal_free_hit_squad(
                         gw=gw, selling_discounts={p: self.discounts[p] for p in retained},
-                        **self.inputs,
+                        **fh_inputs,
                     )
                 plan = self.cache[key]
                 if plan["status"] != "Optimal":
