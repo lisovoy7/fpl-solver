@@ -120,7 +120,7 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
 
     for key in ("non_playing", "forced_lineup", "forced_bench", "forced_squad",
                 "forced_captain", "forced_vice_captain",
-                "points_multiplier", "excluded_players", "extra_players",
+                "points_multiplier", "excluded_players", "excluded_teams", "extra_players",
                 "fixture_overrides", "no_transfer_gws", "rolled_transfers"):
         if key not in config:
             config[key] = []
@@ -217,6 +217,7 @@ def get_player_overrides(config: dict[str, Any]) -> dict[str, Any]:
         "forced_vice_captain": to_non_playing_tuples(config.get("forced_vice_captain") or []),
         "points_multiplier": to_points_multiplier_tuples(config.get("points_multiplier") or []),
         "excluded_players": [int(p) for p in (config.get("excluded_players") or [])],
+        "excluded_teams": [int(t) for t in (config.get("excluded_teams") or [])],
         "extra_players": [int(p) for p in (config.get("extra_players") or [])],
         "no_transfer_gws": [int(g) for g in (config.get("no_transfer_gws") or [])],
         "rolled_transfers": to_rolled_transfers_tuples(config.get("rolled_transfers") or []),

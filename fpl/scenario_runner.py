@@ -90,6 +90,7 @@ def build_solver(scenario: Dict, ctx: Dict) -> Optional[FPLSolver]:
         non_playing_players=ctx["non_playing"],
         banned_players=ctx.get("banned_players"),
         banned_squad_players=scenario.get("banned_squad_players") or ctx.get("banned_squad"),
+        no_buy_players=ctx.get("no_buy_players"),
         first_gw_transfer_penalty=ctx["first_gw_penalty"],
         future_gw_transfer_penalty=ctx.get("future_gw_penalty", 0.0),
         round_trip_penalty=ctx.get("round_trip_penalty", -2.5),

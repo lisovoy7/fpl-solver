@@ -621,6 +621,12 @@ class OptimizeRequest(BaseModel):
     # (create_watchlist drops must_exclude before it exempts must_include) and a
     # `forced_lineup` entry for the same player (the solver drops the forced start).
     excluded_players: list[int] = Field(default_factory=list)
+    # "Never buy a player from these clubs" (FPL team IDs, teams.id). Unowned players
+    # from these clubs are excluded from regular transfers, Wildcard, and Free Hit
+    # (including bench fodder). Players from these clubs who are ALREADY in the current
+    # squad are NOT forced out — they may be kept or sold, and once sold cannot be
+    # transferred back in later (regular transfer, Wildcard, or Free Hit).
+    excluded_teams: list[int] = Field(default_factory=list)
     # Zero out these players' points for the listed GWs (injury/suspension/rotation).
     non_playing: list[NonPlayingEntry] = Field(default_factory=list)
     # Force into the candidate pool even if they fail the min_hist_pct filter.
@@ -1981,6 +1987,30 @@ def _noop_progress(phase: str, done: int | None = None, total: int | None = None
     """Progress sink for the synchronous endpoint, which has nobody to report to."""
 
 
+def _players_in_excluded_teams(
+    excluded_teams: list[int],
+    bootstrap: Optional[dict],
+    predictions: pd.DataFrame,
+) -> set[int]:
+    """Return all FPL element IDs belonging to any club in `excluded_teams`.
+
+    Uses live `bootstrap` club mappings first (authoritative after transfers) and
+    falls back to `predictions['player_team_id']` only for elements absent from
+    `bootstrap` (e.g. synthetic test frames).
+    """
+    excluded_team_set = {int(t) for t in (excluded_teams or [])}
+    if not excluded_team_set:
+        return set()
+    bootstrap_clubs = api.player_club_map(bootstrap) if bootstrap else {}
+    matched = {pid for pid, cid in bootstrap_clubs.items() if cid in excluded_team_set}
+    if predictions is not None and not predictions.empty and "player_team_id" in predictions.columns:
+        for pid, cid in zip(predictions["element"], predictions["player_team_id"]):
+            ip = int(pid)
+            if ip not in bootstrap_clubs and pd.notna(cid) and int(cid) in excluded_team_set:
+                matched.add(ip)
+    return matched
+
+
 async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_progress) -> dict:
     """Pure optimization logic shared by /api/optimize and /api/optimize-async."""
     start_time = time.time()
@@ -2110,8 +2140,15 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
     # treatment: out of the candidate pool entirely.
     owned_set = set(current_squad)
     banned_owned = [p for p in req.excluded_players if p in owned_set]
+    excluded_team_players = _players_in_excluded_teams(req.excluded_teams, bootstrap, predictions)
+    excluded_team_unowned = [p for p in sorted(excluded_team_players) if p not in owned_set]
+    no_buy_owned = [
+        p for p in sorted(excluded_team_players)
+        if p in owned_set and p not in set(banned_owned)
+    ]
     pool_exclude = list(dict.fromkeys(
         [p for p in req.excluded_players if p not in owned_set]
+        + excluded_team_unowned
         + [p for p in NO_BUY_PLAYERS if p not in set(must_include)]
     ))
     # Synthesized gw_data has nobody with real appearances — the filter would
@@ -2262,6 +2299,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
             forced_formation=forced_formation_dict,
             blocked_gws=req.no_free_hit_gws,
             bench_fodder_df=bench_fodder_df,
+            no_buy_players=no_buy_owned,
         )
         fh_benefits = fh_plans.initial
         # Drop any scenario whose Free Hit sub-problem is infeasible (even after the
@@ -2351,6 +2389,7 @@ async def _optimize_inner(req: OptimizeRequest, on_progress: ProgressFn = _noop_
         "forced_formation": forced_formation_dict,
         "non_playing": non_playing_tuples,
         "banned_players": banned_owned,
+        "no_buy_players": no_buy_owned,
         "no_transfer_gws": list(req.no_transfer_gws),
         "rolled_transfers": [(e.gw, e.count) for e in req.rolled_transfers],
         "no_wildcard_gws": list(req.no_wildcard_gws),
